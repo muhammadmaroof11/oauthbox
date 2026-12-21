@@ -300,6 +300,18 @@ export class GoogleMock {
     this.refreshOrder.delete(`${email}|${clientId}`);
   }
 
+  /** The registered URI that `uri` matches, if any. Loopback URIs match on any port, as Google allows for desktop apps. */
+  private registeredRedirect(uri: string, registered: string[]) {
+    if (matchesRedirectUri(uri, registered)) return registered.find((r) => matchesRedirectUri(uri, [r]));
+    let u: URL;
+    try { u = new URL(uri); } catch { return undefined; }
+    const loopback = (x: URL) => x.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(x.hostname);
+    const path = (x: URL) => x.pathname.replace(/\/$/, "");
+    return registered.find((r) => {
+      try { const v = new URL(r); return loopback(u) && loopback(v) && u.hostname === v.hostname && path(u) === path(v); } catch { return false; }
+    });
+  }
+
   private errorPage(c: C, status: number, error: string, message: string) {
     return c.html(
       `<!doctype html><html><head><meta charset="utf-8"><title>Error ${status}: ${escapeHtml(error)}</title>
@@ -439,7 +451,7 @@ export class GoogleMock {
     if (clients.length) {
       const client = clients.find((x) => x.client_id === p.client_id);
       if (!client) return this.errorPage(c, 401, "invalid_client", "The OAuth client was not found.");
-      if (!matchesRedirectUri(p.redirect_uri, client.redirect_uris)) {
+      if (!this.registeredRedirect(p.redirect_uri, client.redirect_uris)) {
         return this.errorPage(c, 400, "redirect_uri_mismatch", AUTHORIZE_ERRORS.redirect_uri_mismatch![1]);
       }
     }
@@ -530,7 +542,8 @@ ${buttons}
 
     const form = new URLSearchParams({
       email: user.email,
-      redirect_uri: p.redirect_uri ?? "",
+      // emulate checks the exact URI; give it the registered one and redirect to the real one below.
+      redirect_uri: this.registeredRedirect(p.redirect_uri ?? "", this.gs.oauthClients.findOneBy("client_id", clientId)?.redirect_uris ?? []) ?? p.redirect_uri ?? "",
       scope: granted.join(" "),
       state: p.state ?? "",
       client_id: clientId,
@@ -546,8 +559,10 @@ ${buttons}
     });
     const location = res.headers.get("location");
     if (!location) return res;
-    const url = new URL(location);
-    const code = url.searchParams.get("code")!;
+    const code = new URL(location).searchParams.get("code")!;
+    const url = new URL(p.redirect_uri ?? "");
+    url.searchParams.set("code", code);
+    if (p.state) url.searchParams.set("state", p.state);
     this.codes.set(code, {
       email: user.email,
       clientId,

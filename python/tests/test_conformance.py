@@ -98,3 +98,20 @@ def test_sign_in_scenarios_without_a_browser(google):
     assert google.sign_in(user="admin", scopes=SCOPES).get("id_token")
     log = google.requests()
     assert any(r["scenario"] == "org_internal" for r in log)
+
+
+def test_plain_build_is_pointed_at_the_simulator(google):
+    from googleapiclient.discovery import build
+
+    creds = google.credentials(google.sign_in(scopes=SCOPES))
+    assert build("gmail", "v1", credentials=creds).users().getProfile(userId="me").execute()["emailAddress"]
+
+
+def test_saved_user_credentials_refresh_against_the_simulator(google, tmp_path):
+    from google.oauth2.credentials import Credentials
+
+    path = tmp_path / "token.json"
+    path.write_text(google.credentials(google.sign_in(scopes=SCOPES)).to_json())
+    creds = Credentials.from_authorized_user_file(str(path))  # google-auth forces Google's token URL here
+    creds.refresh(GoogleRequest())
+    assert creds.token.startswith("ya29.")

@@ -246,3 +246,34 @@ describe("control API", () => {
     expect((await control("/scenario", { name: "nope" })).status).toBe(400);
   });
 });
+
+describe("certs", () => {
+  it("serves /oauth2/v1/certs as X.509 certificates signed by the key, like Google", async () => {
+    const { X509Certificate } = await import("node:crypto");
+    const pems = (await (await fetch(`${sim.url}/oauth2/v1/certs`)).json()) as Record<string, string>;
+    const jwks = (await (await fetch(`${sim.url}/oauth2/v3/certs`)).json()) as { keys: { kid: string }[] };
+    expect(Object.keys(pems)).toEqual(jwks.keys.map((k) => k.kid));
+    for (const pem of Object.values(pems)) {
+      const cert = new X509Certificate(pem);
+      expect(cert.verify(cert.publicKey)).toBe(true);
+    }
+  });
+});
+
+describe("desktop apps", () => {
+  it("accepts any port on a registered loopback redirect URI", async () => {
+    const desktop = await startGoogleMock({ seed: { clients: [{ client_id: "d", client_secret: "s", redirect_uris: ["http://localhost"] }] } });
+    try {
+      const q = new URLSearchParams({ client_id: "d", redirect_uri: "http://localhost:54321/", response_type: "code", scope: "openid", login_hint: "alice", scenario: "success", state: "st" });
+      const back = new URL((await fetch(`${desktop.url}/o/oauth2/v2/auth?${q}`, { redirect: "manual" })).headers.get("location")!);
+      expect(back.origin + back.pathname).toBe("http://localhost:54321/");
+      expect(back.searchParams.get("state")).toBe("st");
+      const t = await fetch(`${desktop.url}/token`, { method: "POST", body: new URLSearchParams({ grant_type: "authorization_code", code: back.searchParams.get("code")!, client_id: "d", client_secret: "s", redirect_uri: "http://localhost:54321/" }) });
+      expect(t.status).toBe(200);
+      q.set("redirect_uri", "http://evil.test:54321/");
+      expect((await fetch(`${desktop.url}/o/oauth2/v2/auth?${q}`)).status).toBe(400);
+    } finally {
+      await desktop.stop();
+    }
+  });
+});

@@ -138,27 +138,77 @@ class GoogleMock:
                            client_id=client_id, client_secret=client_secret,
                            scopes=tokens.get("scope", "").split() or None)
 
-    def build(self, service: str, version: str, credentials: Any = None, **kw: Any):
-        """``googleapiclient.discovery.build`` pointed at the simulator."""
-        from googleapiclient.discovery import build
+    def api_endpoint(self, service: str, version: str) -> str:
         from googleapiclient.discovery_cache import get_static_doc
 
         # api_endpoint replaces rootUrl + servicePath (e.g. "calendar/v3/"), so keep the service path.
         service_path = json.loads(get_static_doc(service, version) or "{}").get("servicePath", "")
+        return f"{self.url}/{service_path}"
+
+    def build(self, service: str, version: str, credentials: Any = None, **kw: Any):
+        """``googleapiclient.discovery.build`` pointed at the simulator."""
+        from googleapiclient.discovery import build
+
         return build(service, version, credentials=credentials, static_discovery=True,
-                     client_options={"api_endpoint": f"{self.url}/{service_path}"}, **kw)
+                     client_options={"api_endpoint": self.api_endpoint(service, version)}, **kw)
 
     @contextlib.contextmanager
-    def patch_google_auth(self) -> Iterator[None]:
-        """Make ``google.oauth2.id_token.verify_oauth2_token`` fetch keys from the simulator."""
-        from google.oauth2 import id_token
+    def patch_googleapiclient(self) -> Iterator[None]:
+        """Make every ``googleapiclient.discovery.build()`` call without ``client_options`` use the simulator."""
+        from googleapiclient import discovery
 
-        old = id_token._GOOGLE_OAUTH2_CERTS_URL
-        id_token._GOOGLE_OAUTH2_CERTS_URL = f"{self.url}/oauth2/v1/certs"
+        real = discovery.build
+
+        def build(service, version, *args, **kw):
+            if not kw.get("client_options"):
+                kw["client_options"] = {"api_endpoint": self.api_endpoint(service, version)}
+                kw.setdefault("static_discovery", True)
+            return real(service, version, *args, **kw)
+
+        discovery.build = build
         try:
             yield
         finally:
-            id_token._GOOGLE_OAUTH2_CERTS_URL = old
+            discovery.build = real
+
+    @contextlib.contextmanager
+    def patch_google_auth(self) -> Iterator[None]:
+        """Point google-auth's hard-coded Google URLs at the simulator: the certs ``verify_oauth2_token`` fetches,
+        and the token endpoint that ``Credentials.from_authorized_user_info/_file`` always sets."""
+        from google.oauth2 import credentials, id_token
+
+        targets = [(id_token, "_GOOGLE_OAUTH2_CERTS_URL", f"{self.url}/oauth2/v1/certs"),
+                   (credentials, "_GOOGLE_OAUTH2_TOKEN_ENDPOINT", f"{self.url}/token")]
+        old = [(mod, name, getattr(mod, name)) for mod, name, _ in targets]
+        for mod, name, value in targets:
+            setattr(mod, name, value)
+        try:
+            yield
+        finally:
+            for mod, name, value in old:
+                setattr(mod, name, value)
+
+
+@contextlib.contextmanager
+def _env(name: str, value: str) -> Iterator[None]:
+    old = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = old
+
+
+def _importable(module: str) -> bool:
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(module) is not None
+    except ModuleNotFoundError:
+        return False
 
 
 def _page_error(html: str) -> str:
@@ -178,10 +228,12 @@ def _node() -> str:
 @contextlib.contextmanager
 def google_mock(seed: Union[str, os.PathLike, dict, None] = None, *, port: int = 0,
                 host: str = "127.0.0.1", patch_google_auth: bool = True,
+                patch_googleapiclient: bool = True,
                 startup_timeout: float = 20.0) -> Iterator[GoogleMock]:
     """Start the simulator for the duration of the ``with`` block.
 
     ``seed`` is a path to google-mock.yaml / .json, or the config as a dict.
+    While it runs, Google's client libraries in this process talk to the simulator (turn off with the patch_* flags).
     """
     tmp = None
     if isinstance(seed, dict):
@@ -196,11 +248,14 @@ def google_mock(seed: Union[str, os.PathLike, dict, None] = None, *, port: int =
     try:
         url = _wait_for_url(proc, startup_timeout)
         mock = GoogleMock(url, proc)
-        try:
-            import google.oauth2.id_token  # noqa: F401
-        except ImportError:
-            patch_google_auth = False
-        with (mock.patch_google_auth() if patch_google_auth else contextlib.nullcontext()):
+        with contextlib.ExitStack() as patches:
+            if patch_google_auth and _importable("google.oauth2.id_token"):
+                patches.enter_context(mock.patch_google_auth())
+            if patch_googleapiclient and _importable("googleapiclient.discovery"):
+                patches.enter_context(mock.patch_googleapiclient())
+            # shortcut: the simulator is plain HTTP, and oauthlib (google-auth-oauthlib, requests-oauthlib) refuses
+            # HTTP token URLs unless this is set; serve HTTPS instead if a client ignores the variable.
+            patches.enter_context(_env("OAUTHLIB_INSECURE_TRANSPORT", "1"))
             yield mock
     finally:
         proc.terminate()

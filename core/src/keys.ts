@@ -1,8 +1,7 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, sign as rsaSign, KeyObject } from "node:crypto";
 import {
   generateKeyPair,
   exportJWK,
-  exportSPKI,
   SignJWT,
   jwtVerify,
   createLocalJWKSet,
@@ -25,7 +24,7 @@ async function newKey(): Promise<SigningKey> {
     kid,
     privateKey,
     jwk: { ...(await exportJWK(publicKey)), kid, use: "sig", alg: "RS256" },
-    pem: await exportSPKI(publicKey),
+    pem: selfSignedCert(KeyObject.from(publicKey), KeyObject.from(privateKey)),
   };
 }
 
@@ -45,7 +44,7 @@ export class KeyRing {
     return { keys: this.keys.map((k) => k.jwk) };
   }
 
-  /** The `/oauth2/v1/certs` shape: kid -> PEM. */
+  /** The `/oauth2/v1/certs` shape: kid -> X.509 certificate PEM (allauth and google-auth parse certificates). */
   pems() {
     return Object.fromEntries(this.keys.map((k) => [k.kid, k.pem]));
   }
@@ -68,4 +67,32 @@ export class KeyRing {
 /** OIDC at_hash: base64url of the left half of SHA-256(access_token). */
 export function atHash(accessToken: string) {
   return createHash("sha256").update(accessToken).digest().subarray(0, 16).toString("base64url");
+}
+
+// Minimal DER encoder: just enough for a self-signed X.509 v3 certificate. Node can parse certificates but not create them.
+const der = (tag: number, ...parts: Buffer[]) => {
+  const body = Buffer.concat(parts);
+  const n = body.length;
+  const len = Buffer.from(n < 128 ? [n] : n < 256 ? [0x81, n] : [0x82, n >> 8, n & 255]); // certificates stay under 64 KiB
+  return Buffer.concat([Buffer.from([tag]), len, body]);
+};
+const seq = (...p: Buffer[]) => der(0x30, ...p);
+const posInt = (b: Buffer) => der(0x02, b[0]! & 0x80 ? Buffer.concat([Buffer.from([0]), b]) : b);
+const utc = (d: Date) => der(0x17, Buffer.from(d.toISOString().replace(/[-:T]/g, "").slice(2, 14) + "Z"));
+const SHA256_RSA = seq(Buffer.from("06092a864886f70d01010b", "hex"), Buffer.from("0500", "hex"));
+
+function selfSignedCert(publicKey: KeyObject, privateKey: KeyObject) {
+  const name = seq(der(0x31, seq(Buffer.from("0603550403", "hex"), der(0x0c, Buffer.from("goauth-sim")))));
+  const now = Date.now();
+  const tbs = seq(
+    der(0xa0, posInt(Buffer.from([2]))),
+    posInt(randomBytes(8)),
+    SHA256_RSA,
+    name,
+    seq(utc(new Date(now - 86_400_000)), utc(new Date(now + 14 * 86_400_000))),
+    name,
+    publicKey.export({ type: "spki", format: "der" }),
+  );
+  const cert = seq(tbs, SHA256_RSA, der(0x03, Buffer.from([0]), rsaSign("sha256", tbs, privateKey)));
+  return `-----BEGIN CERTIFICATE-----\n${cert.toString("base64").match(/.{1,64}/g)!.join("\n")}\n-----END CERTIFICATE-----\n`;
 }
