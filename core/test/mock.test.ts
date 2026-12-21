@@ -1,0 +1,248 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { createRemoteJWKSet, jwtVerify, decodeJwt } from "jose";
+import { startGoogleMock, type RunningMock } from "../src/index.js";
+
+let sim: RunningMock;
+const CLIENT = { client_id: "app.apps.googleusercontent.com", client_secret: "GOCSPX-test", redirect_uris: ["http://localhost:3000/cb"] };
+const GMAIL = "https://www.googleapis.com/auth/gmail.readonly";
+const CAL = "https://www.googleapis.com/auth/calendar";
+
+beforeAll(async () => {
+  sim = await startGoogleMock({ seed: { clients: [CLIENT] } });
+});
+afterAll(() => sim.stop());
+beforeEach(() => fetch(`${sim.url}/__mock/reset`, { method: "POST" }));
+
+const post = (path: string, body: Record<string, string>, headers: Record<string, string> = {}) =>
+  fetch(sim.url + path, { method: "POST", body: new URLSearchParams(body), headers });
+const control = (path: string, body: unknown) =>
+  fetch(`${sim.url}/__mock${path}`, { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" } });
+
+async function authorize(o: { user?: string; scenario?: string; scope?: string; access_type?: string; nonce?: string; prompt?: string } = {}) {
+  const q = new URLSearchParams({
+    client_id: CLIENT.client_id,
+    redirect_uri: CLIENT.redirect_uris[0]!,
+    response_type: "code",
+    scope: o.scope ?? `openid email profile ${GMAIL} ${CAL}`,
+    state: "xyz",
+    login_hint: o.user ?? "alice",
+    scenario: o.scenario ?? "success",
+    access_type: o.access_type ?? "offline",
+    ...(o.nonce ? { nonce: o.nonce } : {}),
+    ...(o.prompt ? { prompt: o.prompt } : {}),
+  });
+  const res = await fetch(`${sim.url}/o/oauth2/v2/auth?${q}`, { redirect: "manual" });
+  return new URL(res.headers.get("location") ?? `${sim.url}/no-redirect?status=${res.status}`);
+}
+
+async function exchange(code: string) {
+  const res = await post("/token", { grant_type: "authorization_code", code, redirect_uri: CLIENT.redirect_uris[0]!, client_id: CLIENT.client_id, client_secret: CLIENT.client_secret });
+  return { status: res.status, json: (await res.json()) as Record<string, any> };
+}
+
+async function login(o: Parameters<typeof authorize>[0] = {}) {
+  const back = await authorize(o);
+  return (await exchange(back.searchParams.get("code")!)).json;
+}
+
+const api = (path: string, token: string, init: RequestInit = {}) =>
+  fetch(sim.url + path, { ...init, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...(init.headers ?? {}) } });
+
+describe("sign-in", () => {
+  it("serves a Google-shaped discovery document", async () => {
+    const d = (await (await fetch(`${sim.url}/.well-known/openid-configuration`)).json()) as Record<string, any>;
+    expect(d.issuer).toBe("https://accounts.google.com");
+    expect(d.token_endpoint).toBe(`${sim.url}/token`);
+    expect(d.jwks_uri).toBe(`${sim.url}/oauth2/v3/certs`);
+  });
+
+  it("issues Google-shaped tokens and a verifiable ID token", async () => {
+    const back = await authorize({ nonce: "n-1" });
+    expect(back.searchParams.get("state")).toBe("xyz");
+    expect(back.searchParams.get("iss")).toBe("https://accounts.google.com");
+    expect(back.searchParams.get("scope")).toContain("openid");
+    const { status, json } = await exchange(back.searchParams.get("code")!);
+    expect(status).toBe(200);
+    expect(json.access_token).toMatch(/^ya29\./);
+    expect(json.refresh_token).toMatch(/^1\/\//);
+    expect(json.expires_in).toBe(3599);
+    expect(json.token_type).toBe("Bearer");
+    const { payload } = await jwtVerify(json.id_token, createRemoteJWKSet(new URL(`${sim.url}/oauth2/v3/certs`)), {
+      issuer: "https://accounts.google.com",
+      audience: CLIENT.client_id,
+    });
+    expect(payload.sub).toMatch(/^\d{21}$/);
+    expect(payload).toMatchObject({ azp: CLIENT.client_id, email: "alice@gmail.com", email_verified: true, nonce: "n-1" });
+    expect(payload.at_hash).toBeTypeOf("string");
+    expect(payload.exp! - payload.iat!).toBe(3600);
+  });
+
+  it("rejects a reused code like Google", async () => {
+    const code = (await authorize()).searchParams.get("code")!;
+    expect((await exchange(code)).status).toBe(200);
+    expect(await exchange(code)).toEqual({ status: 400, json: { error: "invalid_grant", error_description: "Bad Request" } });
+  });
+
+  it("returns no refresh token for online access or a repeat consent", async () => {
+    expect((await login({ access_type: "online" })).refresh_token).toBeUndefined();
+    await fetch(`${sim.url}/__mock/reset`, { method: "POST" });
+    expect((await login()).refresh_token).toBeDefined();
+    expect((await login()).refresh_token).toBeUndefined();
+    expect((await login({ prompt: "consent" })).refresh_token).toBeDefined();
+  });
+
+  it("refreshes, and revoke really invalidates", async () => {
+    const t = await login();
+    const r = await post("/token", { grant_type: "refresh_token", refresh_token: t.refresh_token, client_id: CLIENT.client_id, client_secret: CLIENT.client_secret });
+    const fresh = (await r.json()) as Record<string, any>;
+    expect(fresh.access_token).toMatch(/^ya29\./);
+    expect(fresh.id_token).toBeDefined();
+    expect((await post("/revoke", { token: t.refresh_token })).status).toBe(200);
+    expect((await api("/v1/userinfo", fresh.access_token)).status).toBe(401);
+    const again = await post("/token", { grant_type: "refresh_token", refresh_token: t.refresh_token, client_id: CLIENT.client_id, client_secret: CLIENT.client_secret });
+    expect(await again.json()).toEqual({ error: "invalid_grant", error_description: "Token has been expired or revoked." });
+  });
+
+  it("supports client_secret_basic", async () => {
+    const code = (await authorize()).searchParams.get("code")!;
+    const basic = Buffer.from(`${CLIENT.client_id}:${CLIENT.client_secret}`).toString("base64");
+    const res = await post("/token", { grant_type: "authorization_code", code, redirect_uri: CLIENT.redirect_uris[0]! }, { authorization: `Basic ${basic}` });
+    expect(res.status).toBe(200);
+  });
+
+  it("shows Google's error page for a redirect_uri mismatch", async () => {
+    const q = new URLSearchParams({ client_id: CLIENT.client_id, redirect_uri: "http://evil.test/cb", response_type: "code", scope: "openid" });
+    const res = await fetch(`${sim.url}/o/oauth2/v2/auth?${q}`);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain('data-error="redirect_uri_mismatch"');
+  });
+
+  it("renders a consent page with users and the scenario list", async () => {
+    const q = new URLSearchParams({ client_id: CLIENT.client_id, redirect_uri: CLIENT.redirect_uris[0]!, response_type: "code", scope: "openid email" });
+    const html = await (await fetch(`${sim.url}/o/oauth2/v2/auth?${q}`)).text();
+    expect(html).toContain('data-email="alice@gmail.com"');
+    expect(html).toContain('<option value="id_token_expired">');
+  });
+
+  it("consent_denied redirects with access_denied", async () => {
+    const back = await authorize({ scenario: "consent_denied" });
+    expect(back.searchParams.get("error")).toBe("access_denied");
+    expect(back.searchParams.get("state")).toBe("xyz");
+  });
+
+  it("an ID token scenario picked at sign-in applies at the token exchange", async () => {
+    const t = await login({ scenario: "id_token_expired" });
+    const { exp } = decodeJwt(t.id_token);
+    expect(exp!).toBeLessThan(Date.now() / 1000);
+  });
+
+  it("partial_scopes grants only the basic scopes", async () => {
+    const back = await authorize({ scenario: "partial_scopes" });
+    expect(back.searchParams.get("scope")).toBe("openid email profile");
+  });
+
+  it("tokeninfo returns every ID token claim as a string", async () => {
+    const t = await login();
+    const info = (await (await fetch(`${sim.url}/tokeninfo?id_token=${t.id_token}`)).json()) as Record<string, any>;
+    expect(info.email_verified).toBe("true");
+    expect(info.exp).toMatch(/^\d+$/);
+  });
+
+  it("advancing time expires access tokens", async () => {
+    const t = await login();
+    expect((await api("/gmail/v1/users/me/profile", t.access_token)).status).toBe(200);
+    await control("/time", { advance_seconds: 3600 });
+    expect((await api("/gmail/v1/users/me/profile", t.access_token)).status).toBe(401);
+  });
+});
+
+describe("account linking", () => {
+  it("google_email_changed keeps sub and changes the email", async () => {
+    const a = decodeJwt((await login()).id_token);
+    const b = decodeJwt((await login({ scenario: "google_email_changed", prompt: "consent" })).id_token);
+    expect(b.sub).toBe(a.sub);
+    expect(b.email).toBe("alice.new@gmail.com");
+  });
+
+  it("include_granted_scopes merges earlier grants", async () => {
+    await login({ scope: `openid email ${GMAIL}` });
+    const back = await authorize({ scope: `openid ${CAL}`, scenario: "incremental_consent" });
+    expect(back.searchParams.get("scope")!.split(" ").sort()).toEqual(["email", "openid", CAL, GMAIL].sort());
+  });
+
+  it("revoked_in_google_settings kills the refresh token", async () => {
+    const t = await login();
+    await control("/scenario", { name: "revoked_in_google_settings", once: true });
+    const r = await post("/token", { grant_type: "refresh_token", refresh_token: t.refresh_token, client_id: CLIENT.client_id, client_secret: CLIENT.client_secret });
+    expect(r.status).toBe(400);
+  });
+});
+
+describe("Gmail", () => {
+  it("returns the profile and a queued one-shot rate limit", async () => {
+    const t = await login();
+    await control("/scenario", { name: "gmail_rate_limited", once: true });
+    const limited = await api("/gmail/v1/users/me/messages", t.access_token);
+    expect(limited.status).toBe(429);
+    expect(((await limited.json()) as any).error.errors[0].reason).toBe("rateLimitExceeded");
+    const ok = await api("/gmail/v1/users/me/profile", t.access_token);
+    expect(((await ok.json()) as any).emailAddress).toBe("alice@gmail.com");
+  });
+
+  it("a one-shot scenario waits for a request it applies to", async () => {
+    const t = await login();
+    await control("/scenario", { name: "gmail_message_not_found", once: true });
+    expect((await api("/gmail/v1/users/me/messages", t.access_token)).status).toBe(200); // list: not affected
+    expect((await api("/gmail/v1/users/me/messages/abc", t.access_token)).status).toBe(404);
+  });
+
+  it("checks scopes", async () => {
+    const t = await login({ scope: "openid email" });
+    expect((await api("/gmail/v1/users/me/profile", t.access_token)).status).toBe(403);
+  });
+});
+
+describe("Calendar", () => {
+  it("syncs incrementally with sync tokens, including deletions", async () => {
+    const t = await login();
+    const first = (await (await api("/calendar/v3/calendars/primary/events", t.access_token)).json()) as any;
+    expect(first.nextSyncToken).toBeDefined();
+    const created = (await (
+      await api("/calendar/v3/calendars/primary/events", t.access_token, {
+        method: "POST",
+        body: JSON.stringify({ summary: "Standup", start: { dateTime: "2027-01-04T09:00:00Z" }, end: { dateTime: "2027-01-04T09:15:00Z" } }),
+      })
+    ).json()) as any;
+    const patched = (await (
+      await api(`/calendar/v3/calendars/primary/events/${created.id}`, t.access_token, { method: "PATCH", body: JSON.stringify({ summary: "Standup (moved)" }) })
+    ).json()) as any;
+    expect(patched.summary).toBe("Standup (moved)");
+    expect(patched.start.dateTime).toBe("2027-01-04T09:00:00Z");
+    const delta = (await (await api(`/calendar/v3/calendars/primary/events?syncToken=${first.nextSyncToken}`, t.access_token)).json()) as any;
+    expect(delta.items.map((e: any) => e.summary)).toEqual(["Standup (moved)"]);
+    await api(`/calendar/v3/calendars/primary/events/${created.id}`, t.access_token, { method: "DELETE" });
+    const delta2 = (await (await api(`/calendar/v3/calendars/primary/events?syncToken=${delta.nextSyncToken}`, t.access_token)).json()) as any;
+    expect(delta2.items).toEqual([expect.objectContaining({ id: created.id, status: "cancelled" })]);
+  });
+
+  it("a sync token from before a reset is gone (410)", async () => {
+    const t = await login();
+    const first = (await (await api("/calendar/v3/calendars/primary/events", t.access_token)).json()) as any;
+    await control("/scenario", { name: "calendar_sync_token_expired", once: true });
+    const res = await api(`/calendar/v3/calendars/primary/events?syncToken=${first.nextSyncToken}`, t.access_token);
+    expect(res.status).toBe(410);
+    expect(((await res.json()) as any).error.errors[0].reason).toBe("fullSyncRequired");
+  });
+});
+
+describe("control API", () => {
+  it("logs requests with the scenario they got", async () => {
+    await login({ scenario: "consent_denied" }).catch(() => undefined);
+    const { requests } = (await (await fetch(`${sim.url}/__mock/requests`)).json()) as any;
+    expect(requests[0]).toMatchObject({ path: "/o/oauth2/v2/auth", status: 302, scenario: "consent_denied" });
+  });
+
+  it("rejects unknown scenarios", async () => {
+    expect((await control("/scenario", { name: "nope" })).status).toBe(400);
+  });
+});

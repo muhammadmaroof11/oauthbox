@@ -1,0 +1,964 @@
+// The simulator: wraps emulate's Google plugin (Apache-2.0, see THIRD_PARTY_NOTICES.md) without changing it.
+// Our middleware runs before emulate's routes. It answers some requests itself, and for the rest it forwards
+// an internal copy of the request straight to emulate (marked with INTERNAL) and reshapes the answer.
+
+import {
+  escapeHtml,
+  matchesRedirectUri,
+  type Context,
+  type Hono,
+  type Next,
+  type ServicePlugin,
+  type Store,
+  type TokenMap,
+  type AppEnv,
+} from "@emulators/core";
+import { googlePlugin, getGoogleStore, seedFromConfig } from "@emulators/google";
+import { APPLIES, SCENARIOS, isScenario, type Phase, type RequestInfo, type ScenarioName } from "./scenarios.js";
+import { KeyRing, atHash } from "./keys.js";
+import { subFor, usersOf, type MockConfig, type MockUser } from "./seed.js";
+
+type C = Context<AppEnv>;
+const INTERNAL = "x-goauth-internal";
+const GOOGLE_ISSUER = "https://accounts.google.com";
+const BASIC_SCOPES = new Set([
+  "openid",
+  "email",
+  "profile",
+  "https://www.googleapis.com/auth/userinfo.email",
+  "https://www.googleapis.com/auth/userinfo.profile",
+]);
+const DEFAULT_PICTURE = "https://lh3.googleusercontent.com/a/default-user=s96-c";
+const g = (s: string) => `https://www.googleapis.com/auth/${s}`;
+const GMAIL_READ = ["https://mail.google.com/", g("gmail.modify"), g("gmail.readonly"), g("gmail.metadata"), g("gmail.compose")];
+const CAL_READ = [g("calendar"), g("calendar.readonly"), g("calendar.events"), g("calendar.events.readonly")];
+const CAL_WRITE = [g("calendar"), g("calendar.events")];
+const USERINFO = ["openid", "email", "profile", g("userinfo.email"), g("userinfo.profile")];
+
+interface QueueEntry { name: ScenarioName; once: boolean; client_id?: string; user?: string; delay_ms?: number }
+interface CodeMeta { email: string; clientId: string; bound?: ScenarioName; accessType: string; keepRefresh: boolean; nonce?: string }
+interface TokenMeta { email: string; clientId: string; bound?: ScenarioName; accessType: string }
+interface AccessRecord { email: string; scopes: string[]; expiresAt: number; refreshToken?: string }
+interface RefreshRecord { email: string; scope: string; clientId: string }
+interface PendingCode { created_at: number }
+export interface LoggedRequest { at: string; method: string; path: string; query: Record<string, string>; status: number; scenario?: string }
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function googleError(c: C, code: number, message: string, reason: string, status?: string, domain = "global") {
+  return c.json({ error: { code, message, errors: [{ message, domain, reason }], ...(status ? { status } : {}) } }, code as 400);
+}
+const oauthError = (c: C, status: number, error: string, error_description: string) =>
+  c.json({ error, error_description }, status as 400);
+
+const UNAUTHENTICATED =
+  "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.";
+
+// emulate's token error texts, mapped to Google's.
+const GOOGLE_TOKEN_ERRORS: Record<string, string> = {
+  "The code is incorrect or expired.": "Bad Request",
+  "PKCE verification failed.": "Invalid code verifier.",
+  "The refresh token is invalid.": "Token has been expired or revoked.",
+  "The client_id is incorrect.": "The OAuth client was not found.",
+  "The client_secret is incorrect.": "Unauthorized",
+};
+
+const AUTHORIZE_ERRORS: Partial<Record<ScenarioName, [number, string]>> = {
+  admin_policy_enforced: [400, "Your Google Workspace administrator has blocked access to this app."],
+  org_internal: [403, "This app is restricted to users within its organization."],
+  redirect_uri_mismatch: [400, "You can't sign in to this app because it doesn't comply with Google's OAuth 2.0 policy."],
+  invalid_client: [401, "The OAuth client was not found."],
+  deleted_client: [401, "The OAuth client was deleted."],
+};
+
+async function readParams(req: Request): Promise<Record<string, string>> {
+  const url = new URL(req.url);
+  const out: Record<string, string> = Object.fromEntries(url.searchParams);
+  if (req.method === "GET" || req.method === "HEAD") return out;
+  const text = await req.clone().text();
+  if ((req.headers.get("content-type") ?? "").includes("application/json")) {
+    try {
+      for (const [k, v] of Object.entries(JSON.parse(text) ?? {})) out[k] = String(v);
+    } catch { /* not JSON: treat as empty */ }
+  } else {
+    Object.assign(out, Object.fromEntries(new URLSearchParams(text)));
+  }
+  return out;
+}
+
+export class GoogleMock {
+  readonly keys = new KeyRing();
+  readonly requests: LoggedRequest[] = [];
+  private app!: Hono<AppEnv>;
+  private store!: Store;
+  private tokenMap?: TokenMap;
+  private baseline?: ReturnType<Store["snapshot"]>;
+  private queue: QueueEntry[] = [];
+  private codes = new Map<string, CodeMeta>();
+  private tokens = new Map<string, TokenMeta>();
+  private grants = new Map<string, Set<string>>();
+  private emailAlias = new Map<string, string>();
+  private userScenario = new Map<string, ScenarioName>();
+  private clientScenario = new Map<string, ScenarioName>();
+  private refreshOrder = new Map<string, string[]>();
+  private calChanges: { seq: number; email: string; cal: string; id: string }[] = [];
+  private seq = 0;
+  private minSeq = 0;
+  private scenarioUsed = new WeakMap<Request, string>();
+
+  constructor(readonly config: MockConfig, readonly baseUrl: string) {}
+
+  get issuer() {
+    return this.config.issuer === "self" ? this.baseUrl : GOOGLE_ISSUER;
+  }
+  private get gs() {
+    return getGoogleStore(this.store);
+  }
+  private accessTokens() {
+    return (this.store.getData("google.oauth.accessTokens") as Map<string, AccessRecord> | undefined) ?? new Map<string, AccessRecord>();
+  }
+  private refreshTokens() {
+    return (this.store.getData("google.oauth.refreshTokens") as Map<string, RefreshRecord> | undefined) ?? new Map<string, RefreshRecord>();
+  }
+  private pendingCodes() {
+    return (this.store.getData("google.oauth.pendingCodes") as Map<string, PendingCode> | undefined) ?? new Map<string, PendingCode>();
+  }
+
+  // ---------- plugin ----------
+
+  plugin(): ServicePlugin {
+    return {
+      name: "google",
+      rateLimit: false, // emulate's shared limiter is GitHub-shaped; rate limits here come from scenarios
+      formatError: (err, c, status) =>
+        googleError(c, status, err instanceof Error ? err.message : "Internal error encountered.", status === 404 ? "notFound" : "backendError"),
+      register: (app, store, webhooks, baseUrl, tokenMap, options) => {
+        this.app = app;
+        this.store = store;
+        this.tokenMap = tokenMap;
+        this.routes();
+        googlePlugin.register(app, store, webhooks, baseUrl, tokenMap, options);
+      },
+    };
+  }
+
+  /** Seeds users, clients and mail/calendar data, then remembers this state for reset(). */
+  seed() {
+    this.addUsers(usersOf(this.config));
+    for (const client of this.config.clients ?? []) if (client.scenario) this.clientScenario.set(client.client_id, client.scenario);
+    seedFromConfig(this.store, this.baseUrl, {
+      strict_scopes: true,
+      oauth_clients: this.config.clients?.map(({ scenario: _s, ...c }) => ({ ...c, name: c.name ?? c.client_id })),
+      labels: this.config.labels,
+      messages: this.config.messages,
+      calendars: this.config.calendars,
+      calendar_events: this.config.calendar_events,
+    });
+    this.baseline = this.store.snapshot();
+  }
+
+  addUsers(users: MockUser[]) {
+    seedFromConfig(this.store, this.baseUrl, { users: users.map(({ sub: _s, scenario: _c, ...u }) => u) });
+    for (const u of users) {
+      const rec = this.gs.users.findOneBy("email", u.email);
+      if (rec) this.gs.users.update(rec.id, { uid: u.sub ?? subFor(u.email), picture: rec.picture ?? DEFAULT_PICTURE });
+      if (u.scenario) this.userScenario.set(u.email, u.scenario);
+    }
+  }
+
+  reset() {
+    if (this.baseline) this.store.restore(this.baseline);
+    this.store.setData("google.strict_scopes", true);
+    this.queue = [];
+    this.codes.clear();
+    this.tokens.clear();
+    this.grants.clear();
+    this.emailAlias.clear();
+    this.refreshOrder.clear();
+    this.calChanges = [];
+    this.minSeq = this.seq;
+    this.requests.length = 0;
+    this.userScenario.clear();
+    for (const u of usersOf(this.config)) if (u.scenario) this.userScenario.set(u.email, u.scenario);
+  }
+
+  /** Moves the simulator's clock forward: tokens and codes age by `seconds`. */
+  advanceTime(seconds: number) {
+    const ms = seconds * 1000;
+    for (const rec of this.accessTokens().values()) rec.expiresAt -= ms;
+    for (const rec of this.pendingCodes().values()) rec.created_at -= ms;
+  }
+
+  /** Entry point for HTTP: runs the app and logs each request with the scenario it got. */
+  fetch = async (req: Request) => {
+    const res = await this.app.fetch(req);
+    const url = new URL(req.url);
+    if (!url.pathname.startsWith("/__mock")) {
+      this.requests.push({
+        at: new Date().toISOString(),
+        method: req.method,
+        path: url.pathname,
+        query: Object.fromEntries(url.searchParams),
+        status: res.status,
+        scenario: this.scenarioUsed.get(req),
+      });
+    }
+    return res;
+  };
+
+  // ---------- scenario resolution ----------
+
+  private findUser(hint: string | undefined) {
+    if (!hint) return undefined;
+    const h = hint.toLowerCase();
+    return this.gs.users.all().find((u) => u.email.toLowerCase() === h || u.email.split("@")[0]!.toLowerCase() === h || u.uid === hint);
+  }
+
+  /** Most specific wins: per-request, then /__mock/scenario, then bound to a code or token, then client, then user. */
+  private resolve(
+    c: C,
+    info: RequestInfo,
+    ctx: { override?: string; bound?: ScenarioName; clientId?: string; email?: string },
+  ): { name: ScenarioName; delayMs: number; fromBound?: boolean } | null {
+    const pick = (name: ScenarioName, delayMs = 2000, fromBound = false) => {
+      if (name === "success") return null;
+      this.scenarioUsed.set(c.req.raw, name);
+      return { name, delayMs, fromBound };
+    };
+    const header = c.req.header("x-mock-scenario") ?? ctx.override;
+    if (isScenario(header) && APPLIES[header](info)) return pick(header);
+    const i = this.queue.findIndex(
+      (e) =>
+        APPLIES[e.name](info) &&
+        (!e.client_id || e.client_id === ctx.clientId) &&
+        (!e.user || this.findUser(e.user)?.email === ctx.email),
+    );
+    if (i >= 0) {
+      const e = this.queue[i]!;
+      if (e.once) this.queue.splice(i, 1);
+      return pick(e.name, e.delay_ms);
+    }
+    if (ctx.bound && APPLIES[ctx.bound](info)) return pick(ctx.bound, 2000, true);
+    for (const name of [ctx.clientId && this.clientScenario.get(ctx.clientId), ctx.email && this.userScenario.get(ctx.email)]) {
+      if (name && APPLIES[name](info)) return pick(name);
+    }
+    return null;
+  }
+
+  private info(c: C, phase: Phase): RequestInfo {
+    const url = new URL(c.req.url);
+    return { phase, method: c.req.method, path: url.pathname, query: url.searchParams };
+  }
+
+  // ---------- helpers ----------
+
+  private internal(c: C, init: { url?: string; method?: string; body?: string; contentType?: string } = {}) {
+    const headers = new Headers(c.req.raw.headers);
+    headers.set(INTERNAL, "1");
+    if (init.contentType) headers.set("content-type", init.contentType);
+    const method = init.method ?? c.req.method;
+    const body = init.body ?? (["GET", "HEAD"].includes(method) ? undefined : c.req.raw.clone().body);
+    return this.app.fetch(new Request(init.url ?? c.req.url, { method, headers, body, duplex: "half" } as RequestInit));
+  }
+
+  private on(method: string, pattern: string, handler: (c: C, next: Next) => Promise<Response | void> | Response) {
+    this.app.use(pattern, async (c, next) => (c.req.method === method && !c.req.header(INTERNAL) ? handler(c, next) : next()));
+  }
+
+  private bearer(c: C) {
+    return c.req.header("authorization")?.match(/^Bearer\s+(\S+)\s*$/i)?.[1];
+  }
+
+  private authed(c: C, anyOf: string[]): { email: string; scopes: string[]; token: string } | Response {
+    const token = this.bearer(c);
+    const rec = token ? this.accessTokens().get(token) : undefined;
+    if (!token || !rec || rec.expiresAt <= Date.now() || !this.gs.users.findOneBy("email", rec.email)) {
+      return googleError(c, 401, UNAUTHENTICATED, "authError", "UNAUTHENTICATED");
+    }
+    if (!anyOf.some((s) => rec.scopes.includes(s))) {
+      return googleError(c, 403, "Request had insufficient authentication scopes.", "insufficientPermissions", "PERMISSION_DENIED");
+    }
+    return { email: rec.email, scopes: rec.scopes, token };
+  }
+
+  private shownEmail(email: string) {
+    return this.emailAlias.get(email) ?? email;
+  }
+
+  private revokeGrant(email: string, clientId: string) {
+    for (const [t, rec] of this.accessTokens()) {
+      if (rec.email === email && this.tokens.get(t)?.clientId === clientId) {
+        this.accessTokens().delete(t);
+        this.tokenMap?.delete(t);
+        this.tokens.delete(t);
+      }
+    }
+    for (const [rt, rec] of this.refreshTokens()) {
+      if (rec.email === email && rec.clientId === clientId) this.refreshTokens().delete(rt);
+    }
+    this.grants.delete(`${email}|${clientId}`);
+    this.refreshOrder.delete(`${email}|${clientId}`);
+  }
+
+  private errorPage(c: C, status: number, error: string, message: string) {
+    return c.html(
+      `<!doctype html><html><head><meta charset="utf-8"><title>Error ${status}: ${escapeHtml(error)}</title>
+<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:64px auto;padding:0 16px;color:#202124}h1{font-size:22px;font-weight:500}code{background:#f1f3f4;padding:2px 6px;border-radius:4px}</style></head>
+<body><main data-error="${escapeHtml(error)}"><h1>Access blocked: authorization error</h1><p>${escapeHtml(message)}</p>
+<p>Error ${status}: <code>${escapeHtml(error)}</code></p></main></body></html>`,
+      status as 400,
+    );
+  }
+
+  private async idToken(o: {
+    email: string; clientId: string; scopes: string[]; accessToken: string; nonce?: string; scenario?: ScenarioName;
+  }) {
+    const user = this.gs.users.findOneBy("email", o.email)!;
+    const now = Math.floor(Date.now() / 1000);
+    const has = (...s: string[]) => s.some((x) => o.scopes.includes(x));
+    const iat = o.scenario === "id_token_expired" ? now - 7200 : now;
+    if (o.scenario === "key_rotation") await this.keys.rotate();
+    const claims: Record<string, unknown> = {
+      iss: this.issuer,
+      azp: o.clientId,
+      aud: o.scenario === "id_token_wrong_aud" ? "000000000000-someone-else.apps.googleusercontent.com" : o.clientId,
+      sub: user.uid,
+      ...(user.hd ? { hd: user.hd } : {}),
+      ...(has("email", g("userinfo.email")) ? { email: this.shownEmail(user.email), email_verified: user.email_verified } : {}),
+      at_hash: atHash(o.accessToken),
+      ...(o.nonce ? { nonce: o.scenario === "id_token_nonce_mismatch" ? "not-" + o.nonce : o.nonce } : {}),
+      ...(has("profile", g("userinfo.profile"))
+        ? { name: user.name, picture: user.picture ?? DEFAULT_PICTURE, given_name: user.given_name, family_name: user.family_name }
+        : {}),
+      iat,
+      exp: iat + 3600,
+    };
+    return this.keys.sign(claims, { badSignature: o.scenario === "id_token_bad_signature" });
+  }
+
+  /** emulate names tokens google_*; give them Google's ya29. / 1// shapes everywhere they are stored. */
+  private renameTokens(at: string, rt?: string) {
+    const ya29 = "ya29." + at.replace(/^google_/, "");
+    const rec = this.accessTokens().get(at)!;
+    this.accessTokens().delete(at);
+    this.accessTokens().set(ya29, rec);
+    const tm = this.tokenMap?.get(at);
+    if (tm) { this.tokenMap!.delete(at); this.tokenMap!.set(ya29, tm); }
+    let newRt: string | undefined;
+    if (rt) {
+      newRt = "1//0" + rt.replace(/^google_refresh_/, "");
+      const r = this.refreshTokens().get(rt);
+      if (r) { this.refreshTokens().delete(rt); this.refreshTokens().set(newRt, r); }
+      rec.refreshToken = newRt;
+    }
+    return { at: ya29, rt: newRt };
+  }
+
+  // ---------- routes ----------
+
+  private routes() {
+    const { app } = this;
+
+    // Control API.
+    app.use("/__mock/*", (c) => this.control(c));
+
+    // emulate's consent-form target is only for our internal calls.
+    app.use("/o/oauth2/v2/auth/callback", (c, next) => (c.req.header(INTERNAL) ? next() : c.notFound()));
+
+    this.on("GET", "/.well-known/openid-configuration", (c) =>
+      c.json({
+        issuer: this.issuer,
+        authorization_endpoint: `${this.baseUrl}/o/oauth2/v2/auth`,
+        token_endpoint: `${this.baseUrl}/token`,
+        userinfo_endpoint: `${this.baseUrl}/v1/userinfo`,
+        revocation_endpoint: `${this.baseUrl}/revoke`,
+        jwks_uri: `${this.baseUrl}/oauth2/v3/certs`,
+        response_types_supported: ["code"],
+        subject_types_supported: ["public"],
+        id_token_signing_alg_values_supported: ["RS256"],
+        scopes_supported: ["openid", "email", "profile"],
+        token_endpoint_auth_methods_supported: ["client_secret_post", "client_secret_basic"],
+        claims_supported: ["aud", "email", "email_verified", "exp", "family_name", "given_name", "iat", "iss", "name", "picture", "sub"],
+        code_challenge_methods_supported: ["plain", "S256"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+      }),
+    );
+    this.on("GET", "/oauth2/v3/certs", (c) => c.json(this.keys.jwks()));
+    this.on("GET", "/oauth2/v1/certs", (c) => c.json(this.keys.pems()));
+
+    this.on("GET", "/o/oauth2/v2/auth", (c) => this.authorize(c));
+    this.on("GET", "/o/oauth2/auth", (c) => this.authorize(c));
+    this.on("POST", "/o/oauth2/v2/auth/approve", async (c) => {
+      const form = await readParams(c.req.raw);
+      const params = JSON.parse(form.request ?? "{}") as Record<string, string>;
+      if (form.action === "deny") return this.approve(c, params, form.email ?? "", "consent_denied");
+      return this.approve(c, params, form.email ?? "", form.scenario || undefined);
+    });
+
+    for (const p of ["/token", "/oauth2/v4/token", "/oauth2/token"]) this.on("POST", p, (c) => this.token(c));
+    for (const p of ["/revoke", "/oauth2/revoke", "/o/oauth2/revoke"]) this.on("POST", p, (c) => this.revoke(c));
+    for (const p of ["/tokeninfo", "/oauth2/v3/tokeninfo"]) {
+      this.on("GET", p, (c) => this.tokeninfo(c));
+      this.on("POST", p, (c) => this.tokeninfo(c));
+    }
+
+    // API scenarios run before every API handler, ours and emulate's.
+    app.use("*", async (c, next) => {
+      const path = new URL(c.req.url).pathname;
+      if (c.req.header(INTERNAL) || !/^\/(upload\/)?(gmail|calendar)\/|^\/oauth2\/v[23]\/userinfo|^\/v1\/userinfo/.test(path)) return next();
+      return this.apiScenario(c, next);
+    });
+
+    for (const p of ["/oauth2/v2/userinfo", "/oauth2/v3/userinfo", "/v1/userinfo"]) this.on("GET", p, (c) => this.userinfo(c, p));
+
+    this.on("GET", "/gmail/v1/users/:userId/profile", (c) => {
+      const a = this.authed(c, GMAIL_READ);
+      if (a instanceof Response) return a;
+      const messages = this.gs.messages.findBy("user_email", a.email);
+      const ids = [...messages.map((m) => m.history_id), ...this.gs.history.findBy("user_email", a.email).map((h) => h.gmail_id)]
+        .filter(Boolean)
+        .map((x) => BigInt(x));
+      return c.json({
+        emailAddress: a.email,
+        messagesTotal: messages.length,
+        threadsTotal: new Set(messages.map((m) => m.thread_id)).size,
+        historyId: String(ids.reduce((m, x) => (x > m ? x : m), 0n)),
+      });
+    });
+
+    this.calendarRoutes();
+  }
+
+  // ---------- authorize ----------
+
+  private async authorize(c: C) {
+    const p = Object.fromEntries(new URL(c.req.url).searchParams);
+    if (!p.client_id) return this.errorPage(c, 400, "invalid_request", "Missing required parameter: client_id");
+    if (!p.redirect_uri) return this.errorPage(c, 400, "invalid_request", "Missing required parameter: redirect_uri");
+    const clients = this.gs.oauthClients.all();
+    if (clients.length) {
+      const client = clients.find((x) => x.client_id === p.client_id);
+      if (!client) return this.errorPage(c, 401, "invalid_client", "The OAuth client was not found.");
+      if (!matchesRedirectUri(p.redirect_uri, client.redirect_uris)) {
+        return this.errorPage(c, 400, "redirect_uri_mismatch", AUTHORIZE_ERRORS.redirect_uri_mismatch![1]);
+      }
+    }
+    if ((p.response_type ?? "code") !== "code") {
+      return this.errorPage(c, 400, "unsupported_response_type", `Only response_type=code is simulated, got '${p.response_type}'.`);
+    }
+    const hinted = this.findUser(p.login_hint);
+    if (p.prompt === "none") {
+      const back = new URL(p.redirect_uri);
+      if (p.state) back.searchParams.set("state", p.state);
+      if (!hinted) back.searchParams.set("error", "login_required");
+      else if (!this.grants.has(`${hinted.email}|${p.client_id}`)) back.searchParams.set("error", "consent_required");
+      else return this.approve(c, p, hinted.email, p.scenario);
+      return c.redirect(back.toString(), 302);
+    }
+    if (this.config.auto_approve || (hinted && p.scenario)) {
+      const user = hinted ?? this.gs.users.all()[0];
+      if (!user) return this.errorPage(c, 400, "invalid_request", "No users are seeded.");
+      return this.approve(c, p, user.email, p.scenario);
+    }
+    return this.consentPage(c, p, hinted?.email);
+  }
+
+  private consentPage(c: C, p: Record<string, string>, preselected?: string) {
+    const request = escapeHtml(JSON.stringify(p));
+    const scopes = (p.scope ?? "").split(/\s+/).filter(Boolean);
+    const users = this.gs.users.all().filter((u) => !preselected || u.email === preselected);
+    const options = SCENARIOS.map((s) => `<option value="${s}"${s === (p.scenario ?? "success") ? " selected" : ""}>${s}</option>`).join("");
+    const buttons = users
+      .map(
+        (u) => `<button name="email" value="${escapeHtml(u.email)}" data-email="${escapeHtml(u.email)}">
+<strong>${escapeHtml(u.name)}</strong><span>${escapeHtml(u.email)}${u.hd ? " · Workspace" : ""}${u.email_verified ? "" : " · unverified"}</span></button>`,
+      )
+      .join("");
+    return c.html(`<!doctype html><html><head><meta charset="utf-8"><title>Sign in - Google Accounts (simulated)</title>
+<style>body{font-family:system-ui,sans-serif;background:#f0f4f9;margin:0}main{max-width:480px;margin:48px auto;background:#fff;border-radius:16px;padding:32px}
+h1{font-size:24px;font-weight:400;margin:0 0 8px}p{color:#444}button[name=email]{display:flex;flex-direction:column;align-items:flex-start;width:100%;padding:12px 16px;margin:8px 0;border:1px solid #dadce0;border-radius:8px;background:#fff;cursor:pointer;font:inherit;text-align:left}
+button[name=email]:hover{background:#f8fafd}button span{color:#5f6368;font-size:13px}label{display:block;margin:16px 0 4px;font-size:13px;color:#444}select{width:100%;padding:8px;font:inherit}
+.deny{margin-top:16px;background:none;border:1px solid #dadce0;border-radius:20px;padding:8px 20px;cursor:pointer;font:inherit}ul{font-size:13px;color:#444;padding-left:20px}small{color:#5f6368}</style></head>
+<body><main><h1>Choose an account</h1><p>to continue to <strong>${escapeHtml(p.client_id ?? "")}</strong></p>
+${scopes.length ? `<ul>${scopes.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ul>` : ""}
+<form method="post" action="/o/oauth2/v2/auth/approve"><input type="hidden" name="request" value="${request}">
+<label for="scenario">Scenario</label><select id="scenario" name="scenario">${options}</select>
+${buttons}
+<button class="deny" name="action" value="deny">Cancel (deny access)</button></form>
+<p><small>Simulated Google sign-in. No real Google account is used.</small></p></main></body></html>`);
+  }
+
+  private async approve(c: C, p: Record<string, string>, emailIn: string, requested?: string) {
+    let user = this.findUser(emailIn);
+    if (!user) return this.errorPage(c, 400, "invalid_request", `Unknown user '${emailIn}'.`);
+    const clientId = p.client_id ?? "";
+    const info = this.info(c, "authorize");
+    const s = this.resolve(c, info, { override: requested, clientId, email: user.email })?.name;
+    const bound = isScenario(requested) && !APPLIES[requested](info) ? requested : undefined;
+    const back = new URL(p.redirect_uri ?? "");
+    const fail = (error: string) => {
+      back.searchParams.set("error", error);
+      if (p.state) back.searchParams.set("state", p.state);
+      return c.redirect(back.toString(), 302);
+    };
+    if (s && AUTHORIZE_ERRORS[s]) return this.errorPage(c, AUTHORIZE_ERRORS[s]![0], s, AUTHORIZE_ERRORS[s]![1]);
+    if (s === "consent_denied") return fail("access_denied");
+    const others = this.gs.users.all();
+    const swap =
+      s === "success_workspace_user" ? others.find((u) => u.hd)
+      : s === "unverified_email" ? others.find((u) => !u.email_verified)
+      : s === "link_different_email" ? others.find((u) => u.email !== user!.email)
+      : undefined;
+    if (swap) user = swap;
+    if (s === "google_email_changed") {
+      const [local, domain] = user.email.split("@");
+      this.emailAlias.set(user.email, `${local}.new@${domain}`);
+    }
+
+    const key = `${user.email}|${clientId}`;
+    const requestedScopes = (p.scope ?? "").split(/\s+/).filter(Boolean);
+    let granted = requestedScopes;
+    if (s === "partial_scopes") granted = requestedScopes.filter((x) => BASIC_SCOPES.has(x));
+    if (s === "scope_unticked") {
+      const last = [...requestedScopes].reverse().find((x) => !BASIC_SCOPES.has(x));
+      granted = requestedScopes.filter((x) => x !== last);
+    }
+    const previous = this.grants.get(key);
+    if (previous && (p.include_granted_scopes === "true" || s === "incremental_consent")) granted = [...new Set([...previous, ...granted])];
+    const firstConsent = !previous;
+    this.grants.set(key, new Set([...(previous ?? []), ...granted]));
+
+    const form = new URLSearchParams({
+      email: user.email,
+      redirect_uri: p.redirect_uri ?? "",
+      scope: granted.join(" "),
+      state: p.state ?? "",
+      client_id: clientId,
+      nonce: p.nonce ?? "",
+      code_challenge: p.code_challenge ?? "",
+      code_challenge_method: p.code_challenge_method ?? "",
+    });
+    const res = await this.internal(c, {
+      url: `${this.baseUrl}/o/oauth2/v2/auth/callback`,
+      method: "POST",
+      body: form.toString(),
+      contentType: "application/x-www-form-urlencoded",
+    });
+    const location = res.headers.get("location");
+    if (!location) return res;
+    const url = new URL(location);
+    const code = url.searchParams.get("code")!;
+    this.codes.set(code, {
+      email: user.email,
+      clientId,
+      bound,
+      accessType: p.access_type === "offline" ? "offline" : "online",
+      keepRefresh: p.access_type === "offline" && (firstConsent || (p.prompt ?? "").includes("consent")),
+      nonce: p.nonce || undefined,
+    });
+    url.searchParams.set("scope", granted.join(" "));
+    url.searchParams.set("authuser", "0");
+    url.searchParams.set("prompt", firstConsent || (p.prompt ?? "").includes("consent") ? "consent" : "none");
+    url.searchParams.set("iss", this.issuer);
+    return c.redirect(url.toString(), 302);
+  }
+
+  // ---------- token ----------
+
+  private async token(c: C) {
+    const body = await readParams(c.req.raw);
+    const basic = c.req.header("authorization")?.match(/^Basic\s+(\S+)/i)?.[1];
+    if (basic) {
+      const [id, secret] = Buffer.from(basic, "base64").toString().split(":").map(decodeURIComponent);
+      body.client_id ??= id!;
+      body.client_secret ??= secret ?? "";
+    }
+    const refresh = body.grant_type === "refresh_token";
+    const meta = refresh ? undefined : this.codes.get(body.code ?? "");
+    const rtRec = refresh ? this.refreshTokens().get(body.refresh_token ?? "") : undefined;
+    const clientId = body.client_id ?? "";
+    const email = meta?.email ?? rtRec?.email;
+    const info = this.info(c, refresh ? "refresh" : "token");
+    const sc = this.resolve(c, info, { bound: meta?.bound, clientId, email });
+    const s = sc?.name;
+    if (sc?.fromBound && meta) meta.bound = undefined;
+
+    if (s === "slow") await sleep(sc!.delayMs);
+    if (s === "rate_limited") return oauthError(c, 429, "rate_limit_exceeded", "Rate Limit Exceeded");
+    if (s === "server_error") return oauthError(c, 500, "internal_failure", "Backend Error");
+    if (s === "invalid_client") return oauthError(c, 401, "invalid_client", "The OAuth client was not found.");
+    if (s === "deleted_client") return oauthError(c, 401, "deleted_client", "The OAuth client was deleted.");
+    if (s === "code_expired" || s === "code_reused") {
+      this.pendingCodes().delete(body.code ?? "");
+      this.codes.delete(body.code ?? "");
+      return oauthError(c, 400, "invalid_grant", "Bad Request");
+    }
+    if (s === "pkce_mismatch") return oauthError(c, 400, "invalid_grant", "Invalid code verifier.");
+    if ((s === "refresh_token_revoked" || s === "revoked_in_google_settings") && rtRec) {
+      this.revokeGrant(rtRec.email, rtRec.clientId);
+      return oauthError(c, 400, "invalid_grant", "Token has been expired or revoked.");
+    }
+
+    const res = await this.internal(c, {
+      url: `${this.baseUrl}/oauth2/token`,
+      method: "POST",
+      body: new URLSearchParams(body).toString(),
+      contentType: "application/x-www-form-urlencoded",
+    });
+    const json = (await res.json()) as Record<string, string | number | undefined>;
+    if (res.status !== 200) {
+      const d = String(json.error_description ?? "");
+      return c.json({ ...json, error_description: GOOGLE_TOKEN_ERRORS[d] ?? d }, res.status as 400);
+    }
+
+    const scopes = String(json.scope ?? "").split(/\s+/).filter(Boolean);
+    const userEmail = email ?? this.accessTokens().get(String(json.access_token))?.email ?? "";
+    const names = this.renameTokens(String(json.access_token), json.refresh_token ? String(json.refresh_token) : undefined);
+    const out: Record<string, unknown> = { access_token: names.at, expires_in: 3599 };
+    const key = `${userEmail}|${clientId}`;
+
+    if (!refresh) {
+      this.codes.delete(String(body.code));
+      const keep = meta?.keepRefresh && s !== "no_refresh_token";
+      if (names.rt && keep) {
+        out.refresh_token = names.rt;
+        const order = this.refreshOrder.get(key) ?? [];
+        // Google keeps a limited number of refresh tokens per user and client; the oldest stop working.
+        const limit = s === "refresh_token_limit" ? 1 : 100;
+        order.push(names.rt);
+        while (order.length > limit) this.refreshTokens().delete(order.shift()!);
+        this.refreshOrder.set(key, order);
+      } else if (names.rt) {
+        this.refreshTokens().delete(names.rt);
+        this.accessTokens().get(names.at)!.refreshToken = undefined;
+      }
+    }
+    const bound = meta?.bound; // a scenario picked on the consent page that acts on API calls
+    this.tokens.set(names.at, { email: userEmail, clientId, bound, accessType: refresh ? "offline" : (meta?.accessType ?? "online") });
+
+    out.scope = json.scope;
+    out.token_type = "Bearer";
+    if (scopes.includes("openid")) {
+      out.id_token = await this.idToken({ email: userEmail, clientId, scopes, accessToken: names.at, nonce: refresh ? undefined : meta?.nonce, scenario: s });
+    }
+    return c.json(out, 200, { "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate", Pragma: "no-cache" });
+  }
+
+  private async revoke(c: C) {
+    const token = (await readParams(c.req.raw)).token ?? "";
+    const at = this.accessTokens().get(token);
+    const rt = this.refreshTokens().get(token);
+    if (!at && !rt) return oauthError(c, 400, "invalid_token", "Token expired or revoked");
+    const email = at?.email ?? rt!.email;
+    const clientId = rt?.clientId ?? this.tokens.get(token)?.clientId ?? "";
+    this.revokeGrant(email, clientId);
+    // An access token without our metadata (should not happen) is still removed.
+    this.accessTokens().delete(token);
+    return c.body(null, 200);
+  }
+
+  private async tokeninfo(c: C) {
+    const p = await readParams(c.req.raw);
+    const invalid = () => oauthError(c, 400, "invalid_token", "Invalid Value");
+    if (p.id_token) {
+      try {
+        const { payload, protectedHeader } = await this.keys.verify(p.id_token);
+        return c.json({
+          ...Object.fromEntries(Object.entries(payload).map(([k, v]) => [k, String(v)])),
+          alg: protectedHeader.alg,
+          kid: protectedHeader.kid,
+          typ: protectedHeader.typ,
+        });
+      } catch {
+        return invalid();
+      }
+    }
+    const token = p.access_token ?? this.bearer(c);
+    const rec = token ? this.accessTokens().get(token) : undefined;
+    if (!token || !rec || rec.expiresAt <= Date.now()) return invalid();
+    const meta = this.tokens.get(token);
+    const user = this.gs.users.findOneBy("email", rec.email)!;
+    const exp = Math.floor(rec.expiresAt / 1000);
+    const emailScope = rec.scopes.some((s) => s === "email" || s === g("userinfo.email"));
+    return c.json({
+      azp: meta?.clientId ?? "",
+      aud: meta?.clientId ?? "",
+      sub: user.uid,
+      scope: rec.scopes.join(" "),
+      exp: String(exp),
+      expires_in: String(Math.max(0, exp - Math.floor(Date.now() / 1000))),
+      ...(emailScope ? { email: this.shownEmail(user.email), email_verified: String(user.email_verified) } : {}),
+      access_type: meta?.accessType ?? "online",
+    });
+  }
+
+  private userinfo(c: C, path: string) {
+    const a = this.authed(c, USERINFO);
+    if (a instanceof Response) {
+      return path === "/oauth2/v3/userinfo" && a.status === 401 ? oauthError(c, 401, "invalid_request", "Invalid Credentials") : a;
+    }
+    const u = this.gs.users.findOneBy("email", a.email)!;
+    const email = a.scopes.some((s) => s === "email" || s === g("userinfo.email"));
+    const profile = a.scopes.some((s) => s === "profile" || s === g("userinfo.profile"));
+    const prof = profile ? { name: u.name, given_name: u.given_name, family_name: u.family_name, picture: u.picture ?? DEFAULT_PICTURE } : {};
+    const hd = u.hd ? { hd: u.hd } : {};
+    if (path === "/oauth2/v2/userinfo") {
+      // v2 is the legacy shape: id / verified_email instead of sub / email_verified.
+      return c.json({ id: u.uid, ...(email ? { email: this.shownEmail(u.email), verified_email: u.email_verified } : {}), ...prof, ...hd });
+    }
+    return c.json({ sub: u.uid, ...prof, ...(email ? { email: this.shownEmail(u.email), email_verified: u.email_verified } : {}), ...hd });
+  }
+
+  // ---------- API scenarios ----------
+
+  private async apiScenario(c: C, next: Next) {
+    const token = this.bearer(c);
+    const meta = token ? this.tokens.get(token) : undefined;
+    const sc = this.resolve(c, this.info(c, "api"), { bound: meta?.bound, clientId: meta?.clientId, email: meta?.email });
+    if (!sc) return next();
+    if (sc.fromBound && meta) meta.bound = undefined;
+    switch (sc.name) {
+      case "slow":
+        await sleep(sc.delayMs);
+        return next();
+      case "access_token_expired": {
+        const rec = token ? this.accessTokens().get(token) : undefined;
+        if (rec) rec.expiresAt = Date.now() - 1;
+        return next();
+      }
+      case "revoked_in_google_settings":
+        if (meta) this.revokeGrant(meta.email, meta.clientId);
+        return next();
+      case "rate_limited":
+      case "gmail_rate_limited":
+      case "calendar_rate_limited":
+        return googleError(c, 429, "Rate Limit Exceeded", "rateLimitExceeded", "RESOURCE_EXHAUSTED", "usageLimits");
+      case "server_error":
+        return googleError(c, 500, "Backend Error", "backendError", "INTERNAL");
+      case "gmail_insufficient_scope":
+        return googleError(c, 403, "Request had insufficient authentication scopes.", "insufficientPermissions", "PERMISSION_DENIED");
+      case "gmail_message_not_found":
+        return googleError(c, 404, "Requested entity was not found.", "notFound", "NOT_FOUND");
+      case "calendar_sync_token_expired":
+        return googleError(c, 410, "Sync token is no longer valid, a full sync is required.", "fullSyncRequired");
+      case "calendar_event_conflict":
+        return googleError(c, 409, "The requested identifier already exists.", "duplicate");
+      default:
+        return next();
+    }
+  }
+
+  // ---------- Calendar: sync tokens, get, patch, update ----------
+
+  private calendarFor(email: string, id: string) {
+    const cals = this.gs.calendars.findBy("user_email", email);
+    return id === "primary" ? cals.find((x) => x.primary) ?? cals[0] : cals.find((x) => x.google_id === id);
+  }
+
+  private recordChange(email: string, cal: string, id: string) {
+    this.calChanges.push({ seq: ++this.seq, email, cal, id });
+  }
+
+  private syncToken() {
+    return Buffer.from(`s:${this.seq}`).toString("base64url");
+  }
+
+  // Adapted from emulate's formatCalendarEventResource (Apache-2.0), modified to add the fields Google returns.
+  private formatEvent(e: ReturnType<GoogleMock["gs"]["calendarEvents"]["all"]>[number]) {
+    const cal = this.calendarFor(e.user_email, e.calendar_google_id);
+    const tz = cal?.time_zone ?? "UTC";
+    const range = (dt: string | null, d: string | null) => (dt ? { dateTime: dt, timeZone: tz } : { date: d ?? undefined, timeZone: tz });
+    return this.enrichEvent(
+      {
+        kind: "calendar#event",
+        id: e.google_id,
+        status: e.status,
+        htmlLink: e.html_link ?? undefined,
+        hangoutLink: e.hangout_link ?? undefined,
+        summary: e.summary,
+        description: e.description ?? undefined,
+        location: e.location ?? undefined,
+        created: e.created_at,
+        updated: e.updated_at,
+        start: range(e.start_date_time, e.start_date),
+        end: range(e.end_date_time, e.end_date),
+        attendees: e.attendees.length
+          ? e.attendees.map((a) => ({
+              email: a.email,
+              displayName: a.display_name ?? undefined,
+              responseStatus: a.response_status ?? "needsAction",
+              organizer: a.organizer || undefined,
+              self: a.self || undefined,
+            }))
+          : undefined,
+        transparency: e.transparency ?? undefined,
+      },
+      e.user_email,
+    );
+  }
+
+  /** Adds fields Google always returns that emulate leaves out; the etag changes when the event changes. */
+  private enrichEvent(ev: Record<string, unknown>, email: string) {
+    return {
+      ...ev,
+      etag: `"${Date.parse(String(ev.updated ?? new Date().toISOString()))}000"`,
+      iCalUID: `${ev.id}@google.com`,
+      sequence: ev.sequence ?? 0,
+      creator: ev.creator ?? { email, self: true },
+      organizer: ev.organizer ?? { email, self: true },
+      reminders: ev.reminders ?? { useDefault: true },
+      eventType: ev.eventType ?? "default",
+    };
+  }
+
+  private calendarRoutes() {
+    const events = "/calendar/v3/calendars/:calendarId/events";
+    const one = `${events}/:eventId`;
+    const findEvent = (email: string, calId: string, eventId: string) => {
+      const cal = this.calendarFor(email, calId);
+      return cal && this.gs.calendarEvents.findBy("user_email", email).find((e) => e.calendar_google_id === cal.google_id && e.google_id === eventId);
+    };
+    const notFound = (c: C) => googleError(c, 404, "Not Found", "notFound");
+
+    this.on("GET", events, async (c) => {
+      const a = this.authed(c, CAL_READ);
+      if (a instanceof Response) return a;
+      const cal = this.calendarFor(a.email, c.req.param("calendarId"));
+      const header = { summary: cal?.summary, timeZone: cal?.time_zone ?? "UTC", accessRole: cal?.access_role ?? "owner", defaultReminders: [] };
+      const syncToken = c.req.query("syncToken");
+      if (syncToken) {
+        const since = Number(Buffer.from(syncToken, "base64url").toString().replace(/^s:/, ""));
+        if (!cal || !Number.isInteger(since) || since < this.minSeq || since > this.seq) {
+          return googleError(c, 410, "Sync token is no longer valid, a full sync is required.", "fullSyncRequired");
+        }
+        const ids = [...new Set(this.calChanges.filter((x) => x.seq > since && x.email === a.email && x.cal === cal.google_id).map((x) => x.id))];
+        const items = ids.map((id) => {
+          const e = findEvent(a.email, cal.google_id, id);
+          return e ? this.formatEvent(e) : { kind: "calendar#event", etag: `"${Date.now()}000"`, id, status: "cancelled" };
+        });
+        return c.json({ kind: "calendar#events", etag: `"${this.seq}"`, ...header, updated: new Date().toISOString(), items, nextSyncToken: this.syncToken() });
+      }
+      const res = await this.internal(c);
+      if (res.status !== 200) return res;
+      const json = (await res.json()) as { items: Record<string, unknown>[]; nextPageToken?: string };
+      return c.json({
+        kind: "calendar#events",
+        etag: `"${this.seq}"`,
+        ...header,
+        updated: new Date().toISOString(),
+        items: json.items.map((ev) => this.enrichEvent(ev, a.email)),
+        ...(json.nextPageToken ? { nextPageToken: json.nextPageToken } : { nextSyncToken: this.syncToken() }),
+      });
+    });
+
+    this.on("POST", events, async (c) => {
+      const res = await this.internal(c);
+      if (res.status !== 200) return res;
+      const ev = (await res.json()) as Record<string, unknown>;
+      const email = this.accessTokens().get(this.bearer(c) ?? "")?.email ?? "";
+      const cal = this.calendarFor(email, c.req.param("calendarId"));
+      if (cal) this.recordChange(email, cal.google_id, String(ev.id));
+      return c.json(this.enrichEvent(ev, email));
+    });
+
+    this.on("DELETE", one, async (c) => {
+      const res = await this.internal(c);
+      const email = this.accessTokens().get(this.bearer(c) ?? "")?.email ?? "";
+      const cal = this.calendarFor(email, c.req.param("calendarId"));
+      if (res.status === 204 && cal) this.recordChange(email, cal.google_id, c.req.param("eventId"));
+      return res;
+    });
+
+    this.on("GET", one, (c) => {
+      const a = this.authed(c, CAL_READ);
+      if (a instanceof Response) return a;
+      const e = findEvent(a.email, c.req.param("calendarId"), c.req.param("eventId"));
+      return e ? c.json(this.formatEvent(e)) : notFound(c);
+    });
+
+    const write = (replace: boolean) => async (c: C) => {
+      const a = this.authed(c, CAL_WRITE);
+      if (a instanceof Response) return a;
+      const e = findEvent(a.email, c.req.param("calendarId"), c.req.param("eventId"));
+      if (!e) return notFound(c);
+      let b: Record<string, any>;
+      try {
+        b = (await c.req.raw.clone().json()) as Record<string, any>;
+      } catch {
+        return googleError(c, 400, "Parse Error", "parseError");
+      }
+      const has = (k: string) => replace || k in b;
+      const patch: Record<string, unknown> = {};
+      for (const k of ["summary", "description", "location", "status", "transparency"]) if (has(k)) patch[k] = b[k] ?? null;
+      if (has("start")) { patch.start_date_time = b.start?.dateTime ?? null; patch.start_date = b.start?.date ?? null; }
+      if (has("end")) { patch.end_date_time = b.end?.dateTime ?? null; patch.end_date = b.end?.date ?? null; }
+      if (has("attendees")) {
+        patch.attendees = (b.attendees ?? []).map((x: any) => ({
+          email: x.email,
+          display_name: x.displayName ?? null,
+          response_status: x.responseStatus ?? null,
+          organizer: x.organizer === true,
+          self: x.email === a.email,
+        }));
+      }
+      if (replace && !(b.start && b.end)) return googleError(c, 400, "Missing end time.", "required");
+      const updated = this.gs.calendarEvents.update(e.id, patch)!;
+      this.recordChange(a.email, updated.calendar_google_id, updated.google_id);
+      return c.json(this.formatEvent(updated));
+    };
+    this.on("PATCH", one, write(false));
+    this.on("PUT", one, write(true));
+  }
+
+  // ---------- control API ----------
+
+  private async control(c: C) {
+    const path = new URL(c.req.url).pathname.replace(/^\/__mock/, "");
+    const m = c.req.method;
+    const body = m === "POST" ? ((await c.req.raw.clone().json().catch(() => ({}))) as Record<string, any>) : {};
+    if (m === "GET" && path === "/health") return c.json({ ok: true });
+    if (m === "GET" && path === "/scenarios") return c.json({ scenarios: SCENARIOS });
+    if (path === "/scenario" && m === "POST") {
+      if (!isScenario(body.name)) return c.json({ error: `Unknown scenario '${body.name}'.`, scenarios: SCENARIOS }, 400);
+      const entry: QueueEntry = { name: body.name, once: body.once === true, client_id: body.client_id, user: body.user, delay_ms: body.delay_ms };
+      // A standing scenario replaces the previous standing one; one-shot scenarios queue up in order.
+      if (!entry.once) this.queue = this.queue.filter((e) => e.once);
+      this.queue.push(entry);
+      return c.json({ queue: this.queue });
+    }
+    if (path === "/scenario" && m === "DELETE") {
+      this.queue = [];
+      return c.json({ queue: [] });
+    }
+    if (path === "/scenario" && m === "GET") return c.json({ queue: this.queue });
+    if (path === "/requests" && m === "GET") return c.json({ requests: this.requests });
+    if (path === "/requests" && m === "DELETE") {
+      this.requests.length = 0;
+      return c.json({ requests: [] });
+    }
+    if (path === "/reset" && m === "POST") {
+      this.reset();
+      return c.json({ ok: true });
+    }
+    if (path === "/users" && m === "GET") {
+      return c.json({ users: this.gs.users.all().map((u) => ({ sub: u.uid, email: u.email, name: u.name, hd: u.hd, email_verified: u.email_verified })) });
+    }
+    if (path === "/users" && m === "POST") {
+      const users = (Array.isArray(body.users) ? body.users : [body]) as MockUser[];
+      if (!users.every((u) => typeof u?.email === "string")) return c.json({ error: "Each user needs an email." }, 400);
+      this.addUsers(users);
+      return c.json({ users: users.map((u) => ({ email: u.email, sub: this.gs.users.findOneBy("email", u.email)?.uid })) });
+    }
+    if (path === "/time" && m === "POST") {
+      const seconds = Number(body.advance_seconds);
+      if (!Number.isFinite(seconds) || seconds < 0) return c.json({ error: "advance_seconds must be a number >= 0." }, 400);
+      this.advanceTime(seconds);
+      return c.json({ advanced_seconds: seconds });
+    }
+    if (path === "/keys/rotate" && m === "POST") {
+      await this.keys.rotate();
+      return c.json(this.keys.jwks());
+    }
+    return c.json({ error: `No control endpoint ${m} /__mock${path}` }, 404);
+  }
+}

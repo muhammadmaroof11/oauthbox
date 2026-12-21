@@ -1,0 +1,100 @@
+"""Run Google's own Python client libraries against the simulator."""
+import re
+from pathlib import Path
+
+from google.auth.transport.requests import Request as GoogleRequest
+import pytest
+from google.oauth2 import id_token
+from googleapiclient.errors import HttpError
+
+from goauth_sim import DEFAULT_CLIENT, SCENARIOS, Scenario
+
+GMAIL = "https://www.googleapis.com/auth/gmail.modify"
+CAL = "https://www.googleapis.com/auth/calendar"
+SCOPES = ("openid", "email", "profile", GMAIL, CAL)
+
+
+def test_scenario_names_match_the_core(google):
+    ts = (Path(__file__).parents[2] / "core/src/scenarios.ts").read_text()
+    names = re.findall(r'^\s+"([a-z0-9_]+)",$', ts.split("] as const")[0], re.M)
+    assert tuple(names) == SCENARIOS
+    assert google._control("GET", "/scenarios")["scenarios"] == list(SCENARIOS)
+
+
+def test_verify_oauth2_token_accepts_the_id_token(google):
+    tokens = google.sign_in(scopes=SCOPES, nonce="n1")
+    claims = id_token.verify_oauth2_token(tokens["id_token"], GoogleRequest(),
+                                          DEFAULT_CLIENT["client_id"])
+    assert claims["iss"] == "https://accounts.google.com"
+    assert claims["email"] == "alice@gmail.com" and claims["email_verified"] is True
+    assert re.fullmatch(r"\d{21}", claims["sub"])
+
+
+@pytest.mark.parametrize("scenario,message", [
+    (Scenario.ID_TOKEN_EXPIRED, "expired"),
+    (Scenario.ID_TOKEN_WRONG_AUD, "audience"),
+    (Scenario.ID_TOKEN_BAD_SIGNATURE, "signature"),
+])
+def test_verify_oauth2_token_rejects_bad_id_tokens(google, scenario, message):
+    tokens = google.sign_in(scopes=SCOPES, scenario=scenario)
+    with pytest.raises(ValueError, match=f"(?i){message}"):
+        id_token.verify_oauth2_token(tokens["id_token"], GoogleRequest(),
+                                     DEFAULT_CLIENT["client_id"])
+
+
+def test_gmail_client_library(google):
+    creds = google.credentials(google.sign_in(scopes=SCOPES))
+    gmail = google.build("gmail", "v1", credentials=creds)
+    assert gmail.users().getProfile(userId="me").execute()["emailAddress"] == "alice@gmail.com"
+    labels = {l["id"] for l in gmail.users().labels().list(userId="me").execute()["labels"]}
+    assert "INBOX" in labels
+
+    google.next_scenario(Scenario.GMAIL_RATE_LIMITED)
+    with pytest.raises(HttpError) as err:
+        gmail.users().messages().list(userId="me").execute(num_retries=0)
+    assert err.value.resp.status == 429
+    assert err.value.error_details[0]["reason"] == "rateLimitExceeded"
+
+
+def test_credentials_refresh_after_expiry(google):
+    creds = google.credentials(google.sign_in(scopes=SCOPES))
+    google.advance_time(3600)
+    gmail = google.build("gmail", "v1", credentials=creds)
+    old = creds.token
+    # google-auth refreshes on 401 and retries once.
+    assert gmail.users().getProfile(userId="me").execute()["emailAddress"] == "alice@gmail.com"
+    assert creds.token != old and creds.token.startswith("ya29.")
+
+
+def test_refresh_fails_after_revocation_in_google_settings(google):
+    creds = google.credentials(google.sign_in(scopes=SCOPES))
+    google.next_scenario(Scenario.REVOKED_IN_GOOGLE_SETTINGS)
+    from google.auth.exceptions import RefreshError
+    with pytest.raises(RefreshError, match="invalid_grant"):
+        creds.refresh(GoogleRequest())
+
+
+def test_calendar_client_library_sync(google):
+    cal = google.build("calendar", "v3", credentials=google.credentials(google.sign_in(scopes=SCOPES)))
+    first = cal.events().list(calendarId="primary").execute()
+    ev = cal.events().insert(calendarId="primary", body={
+        "summary": "Planning", "start": {"dateTime": "2027-02-01T10:00:00Z"}, "end": {"dateTime": "2027-02-01T11:00:00Z"},
+    }).execute()
+    cal.events().patch(calendarId="primary", eventId=ev["id"], body={"location": "Room 2"}).execute()
+    delta = cal.events().list(calendarId="primary", syncToken=first["nextSyncToken"]).execute()
+    assert [(e["summary"], e["location"]) for e in delta["items"]] == [("Planning", "Room 2")]
+
+    google.next_scenario(Scenario.CALENDAR_SYNC_TOKEN_EXPIRED)
+    with pytest.raises(HttpError) as err:
+        cal.events().list(calendarId="primary", syncToken=delta["nextSyncToken"]).execute()
+    assert err.value.resp.status == 410
+
+
+def test_sign_in_scenarios_without_a_browser(google):
+    assert google.authorize(scenario=Scenario.CONSENT_DENIED, scopes=SCOPES)["error"] == "access_denied"
+    assert google.authorize(scenario=Scenario.ORG_INTERNAL, scopes=SCOPES) == {"error": "org_internal", "status": 403}
+    assert "refresh_token" not in google.sign_in(scopes=SCOPES, scenario=Scenario.NO_REFRESH_TOKEN)
+    assert google.sign_in(scopes=SCOPES, scenario=Scenario.PKCE_MISMATCH)["error"] == "invalid_grant"
+    assert google.sign_in(user="admin", scopes=SCOPES).get("id_token")
+    log = google.requests()
+    assert any(r["scenario"] == "org_internal" for r in log)

@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "goauth-sim"
+version = "0.1.0"
+description = "Local simulator of Google sign-in (OAuth 2.0 / OpenID Connect), Gmail and Calendar APIs, with switchable scenarios for tests."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["src/goauth_sim/_server/LICENSE", "src/goauth_sim/_server/NOTICE", "src/goauth_sim/_server/THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.9"
+dependencies = ["requests>=2"]
+classifiers = ["Framework :: Pytest", "Topic :: Software Development :: Testing"]
+
+[project.optional-dependencies]
+google = ["google-auth>=2", "google-api-python-client>=2"]
+test = ["pytest>=7", "google-auth>=2", "google-api-python-client>=2"]
+
+[project.entry-points.pytest11]
+goauth_sim = "goauth_sim.pytest_plugin"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/goauth_sim"]
+artifacts = ["src/goauth_sim/_server/*"]

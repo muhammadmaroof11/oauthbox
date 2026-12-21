@@ -1,0 +1,23 @@
+issuer: google          # or: self
+auto_approve: false     # true: skip the consent page
+builtin_users: true     # alice@gmail.com, admin@acme.test, bob@acme.test, unverified@example.com, kid@gmail.com
+users:
+  - email: carol@example.com
+    name: Carol Tester
+    sub: "112233445566778899001"   # optional, otherwise derived from the email
+    scenario: success
+clients:                # leave out to accept any client_id, secret and redirect_uri
+  - client_id: my-app.apps.googleusercontent.com
+    client_secret: GOCSPX-test
+    redirect_uris: [http://localhost:8000/callback]
+messages:               # emulate's format, see @emulators/google
+  - user_email: carol@example.com
+    from: boss@example.com
+    subject: Hello
+    body_text: Hi Carol
+    label_ids: [INBOX, UNREAD]
+calendar_events:
+  - user_email: carol@example.com
+    summary: Kickoff
+    start_date_time: 2027-01-10T09:00:00Z
+    end_date_time: 2027-01-10T09:30:00Z

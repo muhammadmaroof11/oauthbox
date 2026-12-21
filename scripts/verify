@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Typecheck, test the core, rebuild the server bundle, test the Python package against it.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+(cd core && npm ci --silent && npx tsc -p tsconfig.json --noEmit && npx vitest run && node build-bundle.mjs)
+cd python
+[ -d .venv ] || uv venv -q .venv
+uv pip install -q --python .venv -e ".[test]"
+.venv/bin/pytest -q tests
