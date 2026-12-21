@@ -12,7 +12,7 @@ const { values } = parseArgs({
 });
 
 if (values.help) {
-  console.log("Usage: goauth-sim [--port 4000] [--host 127.0.0.1] [--seed google-mock.yaml]\n--port 0 picks a free port.");
+  console.log("Usage: oauthbox [--port 4000] [--host 127.0.0.1] [--seed google-mock.yaml]\n--port 0 picks a free port.");
   process.exit(0);
 }
 

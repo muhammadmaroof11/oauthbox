@@ -19,7 +19,7 @@ import { KeyRing, atHash } from "./keys.js";
 import { subFor, usersOf, type MockConfig, type MockUser } from "./seed.js";
 
 type C = Context<AppEnv>;
-const INTERNAL = "x-goauth-internal";
+const INTERNAL = "x-oauthbox-internal";
 const GOOGLE_ISSUER = "https://accounts.google.com";
 const BASIC_SCOPES = new Set([
   "openid",

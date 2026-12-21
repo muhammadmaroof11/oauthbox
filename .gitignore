@@ -5,4 +5,4 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 # Built from core/ by core/build-bundle.mjs
-python/src/goauth_sim/_server/
+python/src/oauthbox/_server/

@@ -1,6 +1,6 @@
-"""goauth-sim: a local Google sign-in, Gmail and Calendar simulator for tests.
+"""oauthbox: a local Google sign-in, Gmail and Calendar simulator for tests.
 
-    from goauth_sim import google_mock, Scenario
+    from oauthbox import google_mock, Scenario
 
     with google_mock(seed="google-mock.yaml") as google:
         google.next_scenario(Scenario.GMAIL_RATE_LIMITED)
@@ -218,10 +218,10 @@ def _page_error(html: str) -> str:
 
 
 def _node() -> str:
-    node = os.environ.get("GOAUTH_SIM_NODE") or shutil.which("node")
+    node = os.environ.get("OAUTHBOX_NODE") or shutil.which("node")
     if not node:
         # shortcut: needs Node 20+ on PATH until the per-platform binary wheels land.
-        raise RuntimeError("goauth-sim needs Node.js 20+ on PATH (or set GOAUTH_SIM_NODE).")
+        raise RuntimeError("oauthbox needs Node.js 20+ on PATH (or set OAUTHBOX_NODE).")
     return node
 
 
@@ -282,7 +282,7 @@ def _wait_for_url(proc: subprocess.Popen, timeout: float) -> str:
     if "url" not in result:
         proc.kill()
         err = proc.stderr.read() if proc.stderr else ""  # type: ignore[union-attr]
-        raise RuntimeError(f"goauth-sim did not start: {err.strip() or 'timed out'}")
+        raise RuntimeError(f"oauthbox did not start: {err.strip() or 'timed out'}")
     # Drain stderr so the server never blocks on a full pipe.
     threading.Thread(target=lambda: proc.stderr and proc.stderr.read(), daemon=True).start()
     return result["url"]

@@ -7,7 +7,7 @@ import pytest
 from google.oauth2 import id_token
 from googleapiclient.errors import HttpError
 
-from goauth_sim import DEFAULT_CLIENT, SCENARIOS, Scenario
+from oauthbox import DEFAULT_CLIENT, SCENARIOS, Scenario
 
 GMAIL = "https://www.googleapis.com/auth/gmail.modify"
 CAL = "https://www.googleapis.com/auth/calendar"

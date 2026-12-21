@@ -104,7 +104,6 @@ When several of these are set, the most specific wins: a per-request override, t
 ## Open questions
 
 - Which Python frameworks to target first for the fixture and examples. Assumed Django (allauth), Flask and FastAPI, with Django first.
-- Package name. Avoid "google" in the PyPI and npm names because of trademark risk; for example `goauth-sim`.
 - Licence for our code. Apache-2.0 is the natural fit, since our base is Apache-2.0.
 - Whether a hosted public instance is wanted later.
 
@@ -115,10 +114,10 @@ When several of these are set, the most specific wins: a per-request override, t
 
 ## Status (2026-12-21)
 
-- **Extend, not fork: decided.** `core/src/mock.ts` wraps `@emulators/google` 0.15.0 unmodified. emulate's HTTP layer runs every matching middleware before the single matching route, and a middleware cannot read the downstream response. So our middleware either answers a request itself, or forwards an internal copy (header `x-goauth-internal`) straight to emulate and reshapes the answer.
+- **Extend, not fork: decided.** `core/src/mock.ts` wraps `@emulators/google` 0.15.0 unmodified. emulate's HTTP layer runs every matching middleware before the single matching route, and a middleware cannot read the downstream response. So our middleware either answers a request itself, or forwards an internal copy (header `x-oauthbox-internal`) straight to emulate and reshapes the answer.
 - Done: every endpoint and every scenario listed above, the consent page, headless sign-in, the `/__mock` API, the 5 built-in users, the seed file, calendar sync tokens, and the pip package (`google_mock()`, `google` pytest fixture, `build()`, `credentials()`, `patch_google_auth()`). Tests: 23 in `core/test`, 10 conformance tests in `python/tests` with `google-auth` and `google-api-python-client`.
-- Provisional choices, easy to change: package name `goauth-sim` / import `goauth_sim`; our code under Apache-2.0; when no clients are seeded, any client_id is accepted.
-- The pip package bundles the core as one JS file (`core/build-bundle.mjs` writes `python/src/goauth_sim/_server/`, which git ignores) and needs Node 20+ on PATH. emulate's Geist font files are written as empty placeholders, because only emulate's own UI pages use them.
+- **Name: `oauthbox`** (chosen by Maroof, 2026-12-21) for PyPI, npm, the import and the CLI. No "google" in names, for trademark reasons. Licence for our code: Apache-2.0 (recommended; Maroof has not objected). When no clients are seeded, any client_id is accepted.
+- The pip package bundles the core as one JS file (`core/build-bundle.mjs` writes `python/src/oauthbox/_server/`, which git ignores) and needs Node 20+ on PATH. emulate's Geist font files are written as empty placeholders, because only emulate's own UI pages use them.
 
 ## Next steps
 

@@ -1,4 +1,4 @@
-# goauth-sim
+# oauthbox
 
 A local simulator of Google sign-in (OAuth 2.0 / OpenID Connect), the Gmail API and the Calendar API.
 It answers with Google's response shapes, so you can test every login and API scenario without a real
@@ -9,14 +9,14 @@ as a library; see `NOTICE` and `THIRD_PARTY_NOTICES.md`.
 
 ## Layout
 
-- `core/`: the TypeScript server (`startGoogleMock()`, CLI `goauth-sim`).
-- `python/`: the pip package `goauth-sim` (`google_mock()`, pytest fixture `google`). It ships the core as one bundled JS file and runs it with Node 20+.
+- `core/`: the TypeScript server (`startGoogleMock()`, CLI `oauthbox`).
+- `python/`: the pip package `oauthbox` (`google_mock()`, pytest fixture `google`). It ships the core as one bundled JS file and runs it with Node 20+.
 - `scripts/verify`: typecheck, core tests, bundle, Python conformance tests with `google-auth` and `google-api-python-client`.
 
 ## Quick start (Python)
 
 ```python
-from goauth_sim import google_mock, Scenario
+from oauthbox import google_mock, Scenario
 
 with google_mock(seed="google-mock.yaml") as google:
     tokens = google.sign_in(user="alice", scopes=("openid", "email", "profile",

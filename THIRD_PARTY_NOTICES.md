@@ -1,6 +1,6 @@
 # Third-party notices
 
-goauth-sim is licensed under the Apache License, Version 2.0 (see LICENSE).
+oauthbox is licensed under the Apache License, Version 2.0 (see LICENSE).
 The pip package and the server bundle include the software below.
 
 ## emulate (@emulators/core, @emulators/google 0.15.0)

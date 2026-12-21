@@ -1,10 +1,10 @@
-# goauth-sim (Python)
+# oauthbox (Python)
 
 Test Google sign-in, Gmail and Calendar code without a real Google account.
 Not affiliated with Google.
 
 ```python
-from goauth_sim import google_mock, Scenario
+from oauthbox import google_mock, Scenario
 
 with google_mock(seed="google-mock.yaml") as google:
     tokens = google.sign_in(user="alice", scopes=("openid", "email", "profile"))

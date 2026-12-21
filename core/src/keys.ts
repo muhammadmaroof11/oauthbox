@@ -82,7 +82,7 @@ const utc = (d: Date) => der(0x17, Buffer.from(d.toISOString().replace(/[-:T]/g,
 const SHA256_RSA = seq(Buffer.from("06092a864886f70d01010b", "hex"), Buffer.from("0500", "hex"));
 
 function selfSignedCert(publicKey: KeyObject, privateKey: KeyObject) {
-  const name = seq(der(0x31, seq(Buffer.from("0603550403", "hex"), der(0x0c, Buffer.from("goauth-sim")))));
+  const name = seq(der(0x31, seq(Buffer.from("0603550403", "hex"), der(0x0c, Buffer.from("oauthbox")))));
   const now = Date.now();
   const tbs = seq(
     der(0xa0, posInt(Buffer.from([2]))),

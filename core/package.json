@@ -1,5 +1,5 @@
 {
-  "name": "goauth-sim",
+  "name": "oauthbox",
   "version": "0.1.0",
   "description": "Local simulator of Google sign-in (OAuth 2.0 / OpenID Connect), Gmail and Calendar APIs with switchable scenarios.",
   "license": "Apache-2.0",
@@ -7,7 +7,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "goauth-sim": "./dist/cli.js"
+    "oauthbox": "./dist/cli.js"
   },
   "files": [
     "dist",
@@ -31,6 +31,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
+    "bun": "^1.5.0",
     "esbuild": "^0.28.2",
     "typescript": "^5.9.3",
     "vitest": "^3.2.7"
