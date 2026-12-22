@@ -117,11 +117,12 @@ When several of these are set, the most specific wins: a per-request override, t
 - **Extend, not fork: decided.** `core/src/mock.ts` wraps `@emulators/google` 0.15.0 unmodified. emulate's HTTP layer runs every matching middleware before the single matching route, and a middleware cannot read the downstream response. So our middleware either answers a request itself, or forwards an internal copy (header `x-oauthbox-internal`) straight to emulate and reshapes the answer.
 - Done: every endpoint and every scenario listed above, the consent page, headless sign-in, the `/__mock` API, the 5 built-in users, the seed file, calendar sync tokens, and the pip package (`google_mock()`, `google` pytest fixture, `build()`, `credentials()`, `patch_google_auth()`). Tests: 23 in `core/test`, 10 conformance tests in `python/tests` with `google-auth` and `google-api-python-client`.
 - **Name: `oauthbox`** (chosen by Maroof, 2026-12-21) for PyPI, npm, the import and the CLI. No "google" in names, for trademark reasons. Licence for our code: Apache-2.0 (recommended; Maroof has not objected). When no clients are seeded, any client_id is accepted.
-- The pip package bundles the core as one JS file (`core/build-bundle.mjs` writes `python/src/oauthbox/_server/`, which git ignores) and needs Node 20+ on PATH. emulate's Geist font files are written as empty placeholders, because only emulate's own UI pages use them.
+- **Standalone binary: done (2026-12-22).** `core/build-bundle.mjs` writes the JS bundle to `python/src/oauthbox/_server/` (git ignores it); with `--binary <bun target>` it also compiles `_server/bin/oauthbox[.exe]` with Bun (a dev dependency in core). `scripts/build-wheels` makes six platform wheels (macOS x64/arm64, manylinux x64/aarch64, musllinux x64, win_amd64; 66 to 78 MB each, under PyPI's 100 MB limit), plus the pure wheel and sdist, which use Node. Python prefers the binary; `OAUTHBOX_NODE` forces Node. Tested without Node: macOS x64, manylinux x64 (python:3.12-slim) and musllinux x64 (python:3.12-alpine, needs `apk add libstdc++ libgcc`) wheels, all tests pass. Not yet run: Windows, macOS arm64, Linux aarch64. emulate's font reads are replaced at bundle time, so no font files ship.
+- **Responses checked against Google's docs (2026-12-22):** see "How faithful is it?" in README.md for what is verified and what is best effort.
 
 ## Next steps
 
-1. Standalone binary (Bun `--compile` or Node SEA) and per-platform wheels, so Python users need no Node.
-2. Capture real responses from a throwaway Google Cloud test project and fix the fixtures. Unverified so far: token error texts, rate-limit and server-error bodies on `/token`, userinfo error bodies, Calendar 409/410 bodies, the authorize error pages.
-3. Django (allauth) example and docs, then Flask and FastAPI.
-4. npm publish, Docker image, and Node conformance tests with `google-auth-library` and `googleapis`.
+1. CI (GitHub Actions): run `scripts/verify`, build wheels with `scripts/build-wheels`, test each wheel on its own OS (Windows and ARM wheels are untested so far). Publish to PyPI from Maroof's other machine.
+2. Capture real responses from a throwaway Google Cloud test project for the best-effort items in README.md.
+3. npm package (`startGoogleMock()` exists) with a Vitest/Jest helper; Node conformance tests with `google-auth-library` and `googleapis`; Docker image.
+4. Flask and FastAPI examples. Later: Drive, People API, One Tap; report allauth's email-change behaviour upstream.

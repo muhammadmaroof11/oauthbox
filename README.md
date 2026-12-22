@@ -1,85 +1,226 @@
 # oauthbox
 
-A local simulator of Google sign-in (OAuth 2.0 / OpenID Connect), the Gmail API and the Calendar API.
-It answers with Google's response shapes, so you can test every login and API scenario without a real
-Google account. Not affiliated with or endorsed by Google.
+Test "Sign in with Google", Gmail and Google Calendar code without a real Google account.
 
-Built on [emulate](https://github.com/vercel-labs/emulate)'s Google package (Apache-2.0), used unmodified
-as a library; see `NOTICE` and `THIRD_PARTY_NOTICES.md`.
+oauthbox is a local server that speaks Google's OAuth 2.0 / OpenID Connect, Gmail API and Calendar API,
+with Google's paths and response shapes. You switch it into any of 37 scenarios (consent denied,
+expired ID token, revoked refresh token, rate limit, sync token gone...) and see what your app does.
 
-## Layout
+Not affiliated with or endorsed by Google. Built on [emulate](https://github.com/vercel-labs/emulate)'s
+Google package (Apache-2.0), used unmodified as a library; see `NOTICE` and `THIRD_PARTY_NOTICES.md`.
 
-- `core/`: the TypeScript server (`startGoogleMock()`, CLI `oauthbox`).
-- `python/`: the pip package `oauthbox` (`google_mock()`, pytest fixture `google`). It ships the core as one bundled JS file and runs it with Node 20+.
-- `scripts/verify`: typecheck, core tests, bundle, Python conformance tests with `google-auth` and `google-api-python-client`.
+- [Install](#install) · [Quickstart](#quickstart-python) · [pytest](#pytest) · [Django allauth](#django-allauth)
+- [Scenarios](#scenarios) · [Seed file](#seed-file) · [Control API](#control-api) · [Endpoints](#endpoints)
+- [How faithful is it?](#how-faithful-is-it) · [Development](#development)
 
-## Quick start (Python)
+## Install
+
+```bash
+pip install oauthbox            # Python 3.9+
+```
+
+The wheels for macOS, Linux (glibc and musl) and Windows on x86-64, and macOS and Linux on ARM, carry a
+standalone server, so nothing else is needed (on Alpine, first run `apk add libstdc++ libgcc`). On any other platform pip installs the pure wheel, which
+runs the same server with Node.js 20+.
+
+You can also run the server on its own and point any language at it:
+
+```bash
+python -m oauthbox --port 4000 --seed google-mock.yaml
+```
+
+## Quickstart (Python)
 
 ```python
 from oauthbox import google_mock, Scenario
 
 with google_mock(seed="google-mock.yaml") as google:
+    # Headless sign-in (authorization code + PKCE): no browser, no Google account.
     tokens = google.sign_in(user="alice", scopes=("openid", "email", "profile",
-                                                  "https://www.googleapis.com/auth/gmail.modify"))
+                                                  "https://www.googleapis.com/auth/gmail.readonly"))
+    tokens["access_token"]   # "ya29...."
+    tokens["id_token"]       # RS256 JWT, iss=https://accounts.google.com
+
+    # Google's own client libraries, pointed at the simulator.
     gmail = google.build("gmail", "v1", credentials=google.credentials(tokens))
     gmail.users().getProfile(userId="me").execute()
 
-    google.next_scenario(Scenario.GMAIL_RATE_LIMITED)   # next Gmail call: 429 rateLimitExceeded
+    google.next_scenario(Scenario.GMAIL_RATE_LIMITED)   # the next Gmail call gets 429 rateLimitExceeded
     google.advance_time(3600)                           # every access token is now expired
 ```
 
-Inside the `with` block, `google.oauth2.id_token.verify_oauth2_token` fetches keys from the simulator.
+While the `with` block runs, code in the same process that uses Google's libraries talks to the simulator
+without changes:
 
-## Endpoints (Google's paths, one port)
+- `googleapiclient.discovery.build()` calls without `client_options` go to the simulator.
+- `google.oauth2.id_token.verify_oauth2_token()` fetches the simulator's keys.
+- `Credentials.from_authorized_user_file()` refreshes against the simulator. google-auth otherwise forces Google's real token URL here.
+- oauthlib accepts the simulator's plain-HTTP token URL (`OAUTHLIB_INSECURE_TRANSPORT=1`).
 
-| Path | Notes |
+Turn these off with `google_mock(patch_google_auth=False, patch_googleapiclient=False)`.
+
+| Method | What it does |
 |---|---|
-| `GET /.well-known/openid-configuration` | `issuer` is `https://accounts.google.com` (set `issuer: self` for the simulator's URL) |
-| `GET /oauth2/v3/certs`, `GET /oauth2/v1/certs` | JWKS, and the kid-to-PEM map `google-auth` reads. Two keys, rotation on demand |
-| `GET /o/oauth2/v2/auth` | Consent page (users, scenario dropdown, deny), or headless with `login_hint` + `scenario` |
-| `POST /token` (also `/oauth2/token`, `/oauth2/v4/token`) | `ya29.` access tokens, `1//` refresh tokens, `expires_in` 3599, `client_secret_basic` or `_post` |
-| `GET /v1/userinfo`, `/oauth2/v3/userinfo`, `/oauth2/v2/userinfo` | OIDC shape; v2 uses the legacy `id` / `verified_email` |
-| `GET/POST /tokeninfo` | ID token claims as strings, or access token info |
-| `POST /revoke` | Revokes the whole grant: access and refresh tokens |
-| `/gmail/v1/users/me/...` | profile, messages, threads, labels, drafts, history, settings |
-| `/calendar/v3/...` | calendarList, events list (with `syncToken`), get, insert, patch, update, delete, freeBusy |
+| `sign_in(user, scopes, scenario, ...)` | Full code flow; returns the token response (or `{"error": ...}`) |
+| `authorize(user, scenario, ...)` | Consent step only; returns the redirect's query (`code`, `state`, `scope`, or `error`) |
+| `exchange_code(code, ...)` | Token endpoint |
+| `authorization_url(...)` | URL of the consent page, for browser tests |
+| `credentials(tokens)` | `google.oauth2.credentials.Credentials` that refresh against the simulator |
+| `build(service, version, credentials)` | `googleapiclient` client for the simulator |
+| `next_scenario(name, once=True, client_id=, user=, delay_ms=)` / `set_scenario(name)` / `clear_scenarios()` | Pick scenarios |
+| `advance_time(seconds)` | Age every token and code |
+| `add_user(email, **fields)`, `users()` | Manage fake users |
+| `rotate_keys()`, `requests()`, `reset()` | New signing key; request log; back to the seeded state |
 
-Refresh tokens behave like Google's: only with `access_type=offline`, and only on first consent or
-`prompt=consent`. `include_granted_scopes=true` merges earlier grants. `prompt=none` works.
+## pytest
+
+Installing oauthbox adds a `google` fixture: one simulator per test session, reset before each test.
+
+```ini
+# pytest.ini
+[pytest]
+# both optional; a fixed port helps apps that read the URL from settings
+oauthbox_seed = google-mock.yaml
+oauthbox_port = 4999
+```
+
+```python
+from oauthbox import Scenario
+
+def test_login_rejects_an_expired_id_token(google, client):
+    google.next_scenario(Scenario.ID_TOKEN_EXPIRED)
+    ...  # run your login; assert the user is not signed in
+
+def test_gmail_sync_survives_a_rate_limit(google):
+    creds = google.credentials(google.sign_in(scopes=("openid", "https://www.googleapis.com/auth/gmail.readonly")))
+    google.next_scenario(Scenario.GMAIL_RATE_LIMITED)
+    ...  # call your sync code with creds; assert it retries or reports the error
+```
+
+## Django allauth
+
+Point allauth's Google provider at the simulator in your test settings. Nothing else changes:
+
+```python
+SIM = "http://127.0.0.1:4999"          # oauthbox_port in pytest.ini
+SOCIALACCOUNT_PROVIDERS = {
+    "google": {
+        "APPS": [{"client_id": "my-app.apps.googleusercontent.com", "secret": "GOCSPX-test"}],
+        "SCOPE": ["openid", "email", "profile", "https://www.googleapis.com/auth/gmail.readonly"],
+        "AUTH_PARAMS": {"access_type": "offline"},
+        "OAUTH_PKCE_ENABLED": True,
+        "AUTHORIZE_URL": f"{SIM}/o/oauth2/v2/auth",
+        "ACCESS_TOKEN_URL": f"{SIM}/token",
+        "IDENTITY_URL": f"{SIM}/oauth2/v2/userinfo",
+        "CERTS_URL": f"{SIM}/oauth2/v1/certs",
+    }
+}
+```
+
+Then drive the login in a test. The browser step goes to the simulator, the callback goes back to Django:
+
+```python
+from urllib.parse import parse_qsl, urlencode, urlparse
+import requests
+
+def google_login(client, user="alice", scenario="success"):
+    start = client.get("/accounts/google/login/")                      # with SOCIALACCOUNT_LOGIN_ON_GET = True
+    at_google = requests.get(start["Location"] + "&" + urlencode({"login_hint": user, "scenario": scenario}),
+                             allow_redirects=False)
+    if at_google.status_code != 302:
+        return at_google                                               # Google's own error page
+    back = urlparse(at_google.headers["Location"])
+    return client.get(back.path, dict(parse_qsl(back.query)))
+
+def test_matching_email_links_to_the_existing_account(client, google, django_user_model): ...
+```
+
+A complete Django site with 22 allauth scenario tests, plus Google's own Gmail and Calendar quickstarts run
+unmodified, lives in the companion testbed repository (`google-auth-lab-testbed`).
 
 ## Scenarios
 
-Pick one, most specific first: header `X-Mock-Scenario` or `scenario=` on the authorize URL, then
-`POST /__mock/scenario`, then a `scenario` on the client in the seed file, then on the user, then `success`.
-A queued scenario waits until a request it applies to arrives (a Gmail scenario is not used up by a token call).
+You can choose a scenario in five places. If more than one is set, the first in this list wins:
 
-- Sign-in: `success`, `success_workspace_user`, `unverified_email`, `consent_denied`, `partial_scopes`,
-  `admin_policy_enforced`, `org_internal`, `redirect_uri_mismatch`, `invalid_client`, `deleted_client`,
-  `code_reused`, `code_expired`, `pkce_mismatch`, `no_refresh_token`, `access_token_expired`,
-  `refresh_token_revoked`, `id_token_bad_signature`, `id_token_expired`, `id_token_wrong_aud`,
-  `id_token_nonce_mismatch`, `key_rotation`, `rate_limited`, `server_error`, `slow`
-- Account linking: `link_matching_email` (same as success), `link_different_email` (signs in as another user),
-  `google_email_changed` (same `sub`, new email), `incremental_consent`, `scope_unticked`,
-  `revoked_in_google_settings`, `refresh_token_limit`
-- Gmail: `gmail_insufficient_scope`, `gmail_rate_limited`, `gmail_message_not_found`
-- Calendar: `calendar_sync_token_expired` (410), `calendar_event_conflict` (409), `calendar_rate_limited`
+1. The request itself: an `X-Mock-Scenario` header, or `scenario=` on the authorize URL (the consent page's dropdown sets this too).
+2. `POST /__mock/scenario` (`next_scenario` / `set_scenario`).
+3. A scenario bound to a code or token. A scenario chosen at sign-in that acts later, such as `id_token_expired`, waits for the token exchange.
+4. The client's `scenario` in the seed file.
+5. The user's `scenario` in the seed file.
 
-## Seed file (`google-mock.yaml`)
+With none of these set, the scenario is `success`.
+
+A queued scenario waits for a request it applies to, so a Gmail scenario is not used up by a token call.
+
+| Scenario | Where it acts | What happens |
+|---|---|---|
+| **Sign-in** | | |
+| `success` | everywhere | Normal behaviour |
+| `success_workspace_user` | consent | Signs in as the first Workspace user (ID token has `hd`) |
+| `unverified_email` | consent | Signs in as the first user with `email_verified: false` |
+| `consent_denied` | consent | Redirect with `error=access_denied` |
+| `partial_scopes` | consent | Only `openid email profile` are granted |
+| `admin_policy_enforced` | consent | Google error page, `Error 400: admin_policy_enforced` |
+| `org_internal` | consent | Google error page, `Error 403: org_internal` |
+| `redirect_uri_mismatch` | consent | Google error page, `Error 400: redirect_uri_mismatch` |
+| `invalid_client` | consent, token | Error page at consent; 401 `invalid_client` at the token endpoint |
+| `deleted_client` | consent, token | As above with `deleted_client` |
+| `code_reused` | token | 400 `invalid_grant` |
+| `code_expired` | token | 400 `invalid_grant` |
+| `pkce_mismatch` | token | 400 `invalid_grant` |
+| `no_refresh_token` | token | Token response without `refresh_token` |
+| `access_token_expired` | API | The access token expires just before the call: 401, then refresh works |
+| `refresh_token_revoked` | refresh | Grant revoked; 400 `invalid_grant` "Token has been expired or revoked." |
+| `id_token_bad_signature` | token, refresh | ID token signed by a key not in the JWKS (same `kid`) |
+| `id_token_expired` | token, refresh | `exp` an hour in the past |
+| `id_token_wrong_aud` | token, refresh | `aud` is another client |
+| `id_token_nonce_mismatch` | token, refresh | `nonce` differs from the one sent |
+| `key_rotation` | token, refresh | A new signing key; the JWKS keeps the previous one |
+| `rate_limited` | token, API | 429 |
+| `server_error` | token, API | 500 `backendError` |
+| `slow` | everywhere | Waits `delay_ms` (default 2000) first |
+| **Account linking** | | |
+| `link_matching_email` | everywhere | Same as `success`; sign in with the user whose email your app already has |
+| `link_different_email` | consent | Signs in as a different user than the one picked |
+| `google_email_changed` | consent | Same `sub`, new email (`alice.new@gmail.com`) in the ID token, userinfo and tokeninfo |
+| `incremental_consent` | consent | Merges earlier grants, as `include_granted_scopes=true` does |
+| `scope_unticked` | consent | The user unticks the last non-basic scope |
+| `revoked_in_google_settings` | refresh, API | The user removed the app at myaccount.google.com: all tokens for the user and client stop working |
+| `refresh_token_limit` | token | Older refresh tokens for this user and client stop working (Google keeps 100) |
+| **Gmail** | | |
+| `gmail_insufficient_scope` | Gmail | 403 `insufficientPermissions` |
+| `gmail_rate_limited` | Gmail | 429 `rateLimitExceeded` |
+| `gmail_message_not_found` | Gmail message get | 404 `notFound` |
+| **Calendar** | | |
+| `calendar_sync_token_expired` | events list with `syncToken` | 410 `fullSyncRequired` |
+| `calendar_event_conflict` | event insert | 409 `duplicate` |
+| `calendar_rate_limited` | Calendar | 429 `rateLimitExceeded` |
+
+Behaviour that needs no scenario: codes are single-use and expire after 10 minutes, refresh tokens come only with
+`access_type=offline` on first consent or `prompt=consent`, `include_granted_scopes=true` merges grants,
+`prompt=none` returns `login_required` / `consent_required`, revoking any token revokes the whole grant, and
+`advance_time()` expires tokens.
+
+## Seed file
+
+`google-mock.yaml` (or `.json`). Every key is optional.
 
 ```yaml
-issuer: google          # or: self
-auto_approve: false     # true: skip the consent page
+issuer: google          # or: self (iss = the simulator's URL, for generic OIDC clients)
+auto_approve: false     # true: skip the consent page and sign in as login_hint, or the first user
 builtin_users: true     # alice@gmail.com, admin@acme.test, bob@acme.test, unverified@example.com, kid@gmail.com
 users:
   - email: carol@example.com
     name: Carol Tester
-    sub: "112233445566778899001"   # optional, otherwise derived from the email
-    scenario: success
+    sub: "112233445566778899001"   # otherwise derived from the email, stable across runs
+    hd: example.com                # Workspace domain; "" for a consumer account
+    email_verified: true
+    scenario: success              # default scenario for this user
 clients:                # leave out to accept any client_id, secret and redirect_uri
   - client_id: my-app.apps.googleusercontent.com
     client_secret: GOCSPX-test
-    redirect_uris: [http://localhost:8000/callback]
-messages:               # emulate's format, see @emulators/google
+    redirect_uris: [http://localhost:8000/callback]   # loopback URIs match on any port, as at Google
+messages:               # emulate's format
   - user_email: carol@example.com
     from: boss@example.com
     subject: Hello
@@ -92,20 +233,71 @@ calendar_events:
     end_date_time: 2027-01-10T09:30:00Z
 ```
 
-## Control API (`/__mock`)
+`labels` and `calendars` are accepted too, in emulate's format.
 
-`POST /scenario {name, once, client_id?, user?, delay_ms?}` · `GET|DELETE /scenario` · `GET|DELETE /requests` ·
-`POST /reset` · `GET|POST /users` · `POST /time {advance_seconds}` · `POST /keys/rotate` · `GET /scenarios` · `GET /health`
+## Control API
 
-## Fixes on top of emulate
+All under `/__mock`, JSON in and out.
 
-Google's issuer, `azp` and `at_hash` in ID tokens, 21-digit `sub`, `ya29.` / `1//` tokens, real refresh-token
-rules, grant-wide revoke, `client_secret_basic`, `/token` `/revoke` `/tokeninfo` `/v1/userinfo` paths,
-the v2 userinfo shape, Google's token error texts, Gmail profile, Calendar sync tokens / get / patch / update,
-Google-shaped errors for unmatched routes, and no GitHub-style rate limiter.
+| Request | Effect |
+|---|---|
+| `POST /scenario {name, once?, client_id?, user?, delay_ms?}` | Queue a scenario (`once: false` keeps it until replaced) |
+| `GET /scenario`, `DELETE /scenario` | Show or clear the queue |
+| `GET /requests`, `DELETE /requests` | Request log, each entry with the scenario it got |
+| `POST /reset` | Back to the seeded state |
+| `GET /users`, `POST /users` | List users; add one (`{email, ...}`) or several (`{users: [...]}`) |
+| `POST /time {advance_seconds}` | Age tokens and codes |
+| `POST /keys/rotate` | New signing key |
+| `GET /scenarios`, `GET /health` | Scenario names; liveness |
 
-## Not done yet
+## Endpoints
 
-- Standalone binary and per-platform wheels (today the pip package needs Node on PATH), npm publish, Docker image.
-- Captured real Google responses: error texts and some shapes are from memory (see CLAUDE.md).
-- One Tap, Drive, People API, push notifications (`watch`) are out of v1.
+Google's paths, one port.
+
+| Path | Notes |
+|---|---|
+| `GET /.well-known/openid-configuration` | Google's keys; URLs point at the simulator |
+| `GET /oauth2/v3/certs` | JWKS: current and previous key |
+| `GET /oauth2/v1/certs` | kid to X.509 certificate PEM, as google-auth and allauth read it |
+| `GET /o/oauth2/v2/auth` | Consent page with users, a scenario dropdown and Deny; or headless with `login_hint` + `scenario` |
+| `POST /token` (also `/oauth2/token`, `/oauth2/v4/token`) | `ya29.` access tokens, `1//` refresh tokens, `expires_in` 3599; `client_secret_post` or `_basic` |
+| `GET /v1/userinfo`, `/oauth2/v3/userinfo` | OIDC shape |
+| `GET /oauth2/v2/userinfo` | Legacy shape: `id`, `verified_email` |
+| `GET/POST /tokeninfo` | ID token claims as strings, or access token info |
+| `POST /revoke` | Revokes the whole grant |
+| `/gmail/v1/users/me/...` | profile, messages, threads, labels, drafts, history, settings |
+| `/calendar/v3/...` | calendarList, events list (with `syncToken`), get, insert, patch, update, delete, freeBusy |
+
+## How faithful is it?
+
+Checked against Google's documentation (December 2026):
+
+- The discovery document keys, the ID token claims, and the authorization error codes.
+- The refresh-token rules: offline access only, first consent, and a limit of 100 per account and client.
+- Calendar error bodies: 410 `fullSyncRequired` (domain `calendar`, location `syncToken`), 409 `duplicate`, 429 / `rateLimitExceeded`, 500 `backendError`.
+- The 401 `authError` "Invalid Credentials" body from the Gmail and Calendar guides.
+- Revoke returns 200 on success and 400 on error.
+
+Seen from real Google:
+
+- `{"error": "invalid_client", "error_description": "The OAuth client was not found."}` for an unknown client.
+
+Not documented by Google, so written from what client libraries and developers report. Treat these as best effort:
+
+- The token endpoint's `invalid_grant` texts ("Bad Request", "Token has been expired or revoked.", "Invalid code verifier.").
+- The 429 and 500 bodies at the token endpoint.
+- Userinfo error bodies.
+- The `status` field in Gmail error bodies.
+- The look of Google's error pages.
+
+Google's docs show an older ID token example with `"email_verified": "true"` as a string. Current tokens use a
+boolean, and so does oauthbox.
+
+Not in v1: One Tap, Drive, People API, push notifications (`watch`), the device flow.
+
+## Development
+
+- `core/`: the TypeScript server, which wraps `@emulators/google`. Main file: `src/mock.ts`.
+- `python/`: the pip package.
+- `scripts/verify`: typecheck, core tests, the JS bundle, then the Python conformance tests with `google-auth` and `google-api-python-client`.
+- `scripts/build-wheels`: six platform wheels with a Bun-compiled server, the pure wheel and the sdist, in `python/dist`.

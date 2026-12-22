@@ -45,14 +45,16 @@ export interface LoggedRequest { at: string; method: string; path: string; query
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function googleError(c: C, code: number, message: string, reason: string, status?: string, domain = "global") {
-  return c.json({ error: { code, message, errors: [{ message, domain, reason }], ...(status ? { status } : {}) } }, code as 400);
+function googleError(c: C, code: number, message: string, reason: string, status?: string, domain = "global", extra: Record<string, string> = {}) {
+  return c.json({ error: { code, message, errors: [{ message, domain, reason, ...extra }], ...(status ? { status } : {}) } }, code as 400);
 }
+// Bodies as Google's Calendar error guide shows them (no "status" field):
+// https://developers.google.com/workspace/calendar/api/guides/errors
+const syncTokenGone = (c: C) =>
+  googleError(c, 410, "Sync token is no longer valid, a full sync is required.", "fullSyncRequired", undefined, "calendar", { locationType: "parameter", location: "syncToken" });
 const oauthError = (c: C, status: number, error: string, error_description: string) =>
   c.json({ error, error_description }, status as 400);
 
-const UNAUTHENTICATED =
-  "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.";
 
 // emulate's token error texts, mapped to Google's.
 const GOOGLE_TOKEN_ERRORS: Record<string, string> = {
@@ -273,9 +275,10 @@ export class GoogleMock {
     const token = this.bearer(c);
     const rec = token ? this.accessTokens().get(token) : undefined;
     if (!token || !rec || rec.expiresAt <= Date.now() || !this.gs.users.findOneBy("email", rec.email)) {
-      return googleError(c, 401, UNAUTHENTICATED, "authError", "UNAUTHENTICATED");
+      // As the Gmail and Calendar error guides show it.
+      return googleError(c, 401, "Invalid Credentials", "authError", "UNAUTHENTICATED", "global", { locationType: "header", location: "Authorization" });
     }
-    if (!anyOf.some((s) => rec.scopes.includes(s))) {
+    if (anyOf.length && !anyOf.some((s) => rec.scopes.includes(s))) {
       return googleError(c, 403, "Request had insufficient authentication scopes.", "insufficientPermissions", "PERMISSION_DENIED");
     }
     return { email: rec.email, scopes: rec.scopes, token };
@@ -418,7 +421,9 @@ export class GoogleMock {
     app.use("*", async (c, next) => {
       const path = new URL(c.req.url).pathname;
       if (c.req.header(INTERNAL) || !/^\/(upload\/)?(gmail|calendar)\/|^\/oauth2\/v[23]\/userinfo|^\/v1\/userinfo/.test(path)) return next();
-      return this.apiScenario(c, next);
+      // Answer bad tokens here so every API gives the same 401 body (emulate's routes word it differently).
+      const guarded = (async () => (/userinfo/.test(path) || !(this.authed(c, []) instanceof Response) ? next() : this.authed(c, []))) as Next;
+      return this.apiScenario(c, guarded);
     });
 
     for (const p of ["/oauth2/v2/userinfo", "/oauth2/v3/userinfo", "/v1/userinfo"]) this.on("GET", p, (c) => this.userinfo(c, p));
@@ -755,7 +760,7 @@ ${buttons}
       case "gmail_message_not_found":
         return googleError(c, 404, "Requested entity was not found.", "notFound", "NOT_FOUND");
       case "calendar_sync_token_expired":
-        return googleError(c, 410, "Sync token is no longer valid, a full sync is required.", "fullSyncRequired");
+        return syncTokenGone(c);
       case "calendar_event_conflict":
         return googleError(c, 409, "The requested identifier already exists.", "duplicate");
       default:
@@ -844,7 +849,7 @@ ${buttons}
       if (syncToken) {
         const since = Number(Buffer.from(syncToken, "base64url").toString().replace(/^s:/, ""));
         if (!cal || !Number.isInteger(since) || since < this.minSeq || since > this.seq) {
-          return googleError(c, 410, "Sync token is no longer valid, a full sync is required.", "fullSyncRequired");
+          return syncTokenGone(c);
         }
         const ids = [...new Set(this.calChanges.filter((x) => x.seq > since && x.email === a.email && x.cal === cal.google_id).map((x) => x.id))];
         const items = ids.map((id) => {

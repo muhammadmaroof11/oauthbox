@@ -277,3 +277,15 @@ describe("desktop apps", () => {
     }
   });
 });
+
+describe("error bodies", () => {
+  it("answers a bad token on every API with the documented 401 body", async () => {
+    for (const path of ["/gmail/v1/users/me/messages", "/calendar/v3/calendars/primary/events", "/gmail/v1/users/me/profile"]) {
+      const res = await api(path, "ya29.nope");
+      expect(res.status).toBe(401);
+      expect(((await res.json()) as any).error.errors[0]).toEqual({
+        message: "Invalid Credentials", domain: "global", reason: "authError", locationType: "header", location: "Authorization",
+      });
+    }
+  });
+});

@@ -1,6 +1,6 @@
 # oauthbox (Python)
 
-Test Google sign-in, Gmail and Calendar code without a real Google account.
+Test "Sign in with Google", Gmail and Calendar code without a real Google account.
 Not affiliated with Google.
 
 ```python
@@ -13,5 +13,7 @@ with google_mock(seed="google-mock.yaml") as google:
 ```
 
 With pytest, the `google` fixture starts one simulator per session and resets it before each test.
+`python -m oauthbox --port 4000` runs the server on its own.
 
-Needs Node.js 20+ on PATH for now. See the repository README for scenarios and the seed file.
+Platform wheels include a standalone server. Elsewhere the pure wheel needs Node.js 20+.
+The full guide covers all 37 scenarios, the seed file and a Django allauth example: see the repository README.

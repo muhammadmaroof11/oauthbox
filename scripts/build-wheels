@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Builds python/dist: one wheel per platform with a standalone server (Bun-compiled, no Node needed),
+# a pure py3-none-any wheel that runs the JS bundle with Node, and the sdist.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+(cd core && npm ci --silent)
+cd python
+[ -d .venv ] || uv venv -q .venv
+uv pip install -q --python .venv wheel
+rm -rf dist
+# bun target -> wheel platform tag
+TARGETS=(
+  "bun-darwin-arm64 macosx_11_0_arm64"
+  "bun-darwin-x64 macosx_10_15_x86_64"
+  "bun-linux-x64 manylinux_2_17_x86_64"
+  "bun-linux-arm64 manylinux_2_17_aarch64"
+  "bun-linux-x64-musl musllinux_1_2_x86_64"
+  "bun-windows-x64 win_amd64"
+)
+for t in "${TARGETS[@]}"; do
+  set -- $t
+  (cd ../core && node build-bundle.mjs --binary "$1" >/dev/null)
+  uv build -q --wheel --out-dir dist/tmp
+  .venv/bin/python -m wheel tags --remove --python-tag py3 --abi-tag none --platform-tag "$2" dist/tmp/*.whl >/dev/null
+  mv dist/tmp/*.whl dist/ && rm -rf dist/tmp
+done
+(cd ../core && node build-bundle.mjs)   # no binary: pure wheel and sdist
+rm -rf src/oauthbox/_server/bin
+uv build -q --out-dir dist
+ls -lh dist

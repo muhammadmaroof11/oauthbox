@@ -29,6 +29,8 @@ from .scenarios import SCENARIOS, Scenario
 __all__ = ["GoogleMock", "google_mock", "Scenario", "SCENARIOS", "DEFAULT_CLIENT"]
 
 SERVER = Path(__file__).parent / "_server" / "server.mjs"
+# Platform wheels carry a standalone executable; the sdist and the pure wheel fall back to Node + server.mjs.
+BINARY = Path(__file__).parent / "_server" / "bin" / ("oauthbox.exe" if os.name == "nt" else "oauthbox")
 DEFAULT_CLIENT = {
     "client_id": "test-client.apps.googleusercontent.com",
     "client_secret": "GOCSPX-test-secret",
@@ -217,12 +219,14 @@ def _page_error(html: str) -> str:
     return html[i + len(marker):html.find('"', i + len(marker))] if i >= 0 else "unknown"
 
 
-def _node() -> str:
+def _server_command() -> list:
+    if BINARY.exists() and not os.environ.get("OAUTHBOX_NODE"):
+        return [str(BINARY)]
     node = os.environ.get("OAUTHBOX_NODE") or shutil.which("node")
     if not node:
-        # shortcut: needs Node 20+ on PATH until the per-platform binary wheels land.
-        raise RuntimeError("oauthbox needs Node.js 20+ on PATH (or set OAUTHBOX_NODE).")
-    return node
+        raise RuntimeError("This oauthbox install has no bundled server for your platform: install Node.js 20+ "
+                           "(or set OAUTHBOX_NODE), or install a platform wheel.")
+    return [node, str(SERVER)]
 
 
 @contextlib.contextmanager
@@ -241,7 +245,7 @@ def google_mock(seed: Union[str, os.PathLike, dict, None] = None, *, port: int =
         json.dump(seed, tmp)
         tmp.close()
         seed = tmp.name
-    cmd = [_node(), str(SERVER), "--port", str(port), "--host", host]
+    cmd = _server_command() + ["--port", str(port), "--host", host]
     if seed:
         cmd += ["--seed", str(seed)]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
