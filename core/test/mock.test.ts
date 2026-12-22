@@ -289,3 +289,39 @@ describe("error bodies", () => {
     }
   });
 });
+
+describe("emulate compatibility", () => {
+  it("reads emulate's seed keys (google:, oauth_clients) and serves v1 tokeninfo", async () => {
+    const emu = await startGoogleMock({ seed: { oauth_clients: [{ client_id: "c1", client_secret: "s1", redirect_uris: ["http://app.test/cb"] }], issuer: "self" } as any });
+    try {
+      const bad = new URLSearchParams({ client_id: "nope", redirect_uri: "http://app.test/cb", response_type: "code", scope: "openid" });
+      expect((await fetch(`${emu.url}/o/oauth2/v2/auth?${bad}`)).status).toBe(401);
+      const t = await emu.signIn({ clientId: "c1", clientSecret: "s1", redirectUri: "http://app.test/cb", scopes: ["openid", "email"] });
+      expect(decodeJwt(t.id_token).iss).toBe(emu.url);
+      const info = (await (await fetch(`${emu.url}/oauth2/v1/tokeninfo?access_token=${t.access_token}`)).json()) as any;
+      expect(info).toMatchObject({ issued_to: "c1", email: "alice@gmail.com", verified_email: true });
+      expect(info.expires_in).toBeTypeOf("number");
+    } finally {
+      await emu.stop();
+    }
+  });
+});
+
+describe("batch", () => {
+  it("answers a Gmail batch request part by part", async () => {
+    const t = await login();
+    const b = "xyz";
+    const body = [
+      `--${b}`, "Content-Type: application/http", "Content-ID: <one>", "", "GET /gmail/v1/users/me/profile", "", "",
+      `--${b}`, "Content-Type: application/http", "Content-ID: <two>", "", "GET /gmail/v1/users/me/messages/nope", "", "",
+      `--${b}--`, "",
+    ].join("\r\n");
+    const res = await fetch(`${sim.url}/batch/gmail/v1`, { method: "POST", body, headers: { authorization: `Bearer ${t.access_token}`, "content-type": `multipart/mixed; boundary=${b}` } });
+    const text = await res.text();
+    expect(res.headers.get("content-type")).toMatch(/^multipart\/mixed; boundary=batch_/);
+    expect(text).toContain("Content-ID: <response-one>");
+    expect(text).toContain("HTTP/1.1 200");
+    expect(text).toContain('"emailAddress":"alice@gmail.com"');
+    expect(text).toContain("HTTP/1.1 404");
+  });
+});

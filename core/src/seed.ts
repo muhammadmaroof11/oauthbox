@@ -24,15 +24,23 @@ export interface MockConfig {
   issuer?: "google" | "self";
   /** Skip the consent page: sign in as login_hint, or the first user. */
   auto_approve?: boolean;
+  /**
+   * Answer like emulate where it differs from Google, for apps written against emulate:
+   * /oauth2/v2/userinfo returns the OIDC fields (sub, email_verified) instead of Google's legacy id / verified_email.
+   */
+  emulate_compat?: boolean;
   /** Seed the five built-in users (default true). */
   builtin_users?: boolean;
   users?: MockUser[];
   /** When empty, any client_id, secret and redirect_uri is accepted. */
   clients?: MockClient[];
+  /** emulate's name for `clients`, so emulate seed files work unchanged. */
+  oauth_clients?: MockClient[];
   labels?: GoogleSeedConfig["labels"];
   messages?: GoogleSeedConfig["messages"];
   calendars?: GoogleSeedConfig["calendars"];
   calendar_events?: GoogleSeedConfig["calendar_events"];
+  drive_items?: GoogleSeedConfig["drive_items"];
 }
 
 export const BUILTIN_USERS: MockUser[] = [
@@ -64,3 +72,5 @@ export function usersOf(config: MockConfig): MockUser[] {
   const ownEmails = new Set(own.map((u) => u.email.toLowerCase()));
   return [...BUILTIN_USERS.filter((u) => !ownEmails.has(u.email)), ...own];
 }
+
+export const clientsOf = (config: MockConfig) => config.clients ?? config.oauth_clients ?? [];

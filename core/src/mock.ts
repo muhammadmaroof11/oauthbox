@@ -16,7 +16,7 @@ import {
 import { googlePlugin, getGoogleStore, seedFromConfig } from "@emulators/google";
 import { APPLIES, SCENARIOS, isScenario, type Phase, type RequestInfo, type ScenarioName } from "./scenarios.js";
 import { KeyRing, atHash } from "./keys.js";
-import { subFor, usersOf, type MockConfig, type MockUser } from "./seed.js";
+import { clientsOf, subFor, usersOf, type MockConfig, type MockUser } from "./seed.js";
 
 type C = Context<AppEnv>;
 const INTERNAL = "x-oauthbox-internal";
@@ -147,14 +147,16 @@ export class GoogleMock {
   /** Seeds users, clients and mail/calendar data, then remembers this state for reset(). */
   seed() {
     this.addUsers(usersOf(this.config));
-    for (const client of this.config.clients ?? []) if (client.scenario) this.clientScenario.set(client.client_id, client.scenario);
+    const clients = clientsOf(this.config);
+    for (const client of clients) if (client.scenario) this.clientScenario.set(client.client_id, client.scenario);
     seedFromConfig(this.store, this.baseUrl, {
       strict_scopes: true,
-      oauth_clients: this.config.clients?.map(({ scenario: _s, ...c }) => ({ ...c, name: c.name ?? c.client_id })),
+      oauth_clients: clients.map(({ scenario: _s, ...c }) => ({ ...c, name: c.name ?? c.client_id })),
       labels: this.config.labels,
       messages: this.config.messages,
       calendars: this.config.calendars,
       calendar_events: this.config.calendar_events,
+      drive_items: this.config.drive_items,
     });
     this.baseline = this.store.snapshot();
   }
@@ -412,6 +414,7 @@ export class GoogleMock {
 
     for (const p of ["/token", "/oauth2/v4/token", "/oauth2/token"]) this.on("POST", p, (c) => this.token(c));
     for (const p of ["/revoke", "/oauth2/revoke", "/o/oauth2/revoke"]) this.on("POST", p, (c) => this.revoke(c));
+    this.on("GET", "/oauth2/v1/tokeninfo", (c) => this.tokeninfoV1(c));
     for (const p of ["/tokeninfo", "/oauth2/v3/tokeninfo"]) {
       this.on("GET", p, (c) => this.tokeninfo(c));
       this.on("POST", p, (c) => this.tokeninfo(c));
@@ -444,6 +447,48 @@ export class GoogleMock {
     });
 
     this.calendarRoutes();
+    for (const p of ["/batch/gmail/v1", "/batch/calendar/v3", "/batch"]) this.on("POST", p, (c) => this.batch(c));
+  }
+
+  /** Google's HTTP batch: multipart/mixed of application/http requests in, the same shape out (at most 100 parts). */
+  private async batch(c: C) {
+    const boundary = c.req.header("content-type")?.match(/boundary="?([^";]+)"?/)?.[1];
+    if (!boundary) return googleError(c, 400, "Batch requests need a multipart/mixed body with a boundary.", "badRequest");
+    const text = await c.req.raw.clone().text();
+    const parts = text.split(`--${boundary}`).slice(1).filter((p) => !p.startsWith("--")).map((p) => p.replace(/^\r?\n/, ""));
+    if (parts.length > 100) return googleError(c, 400, "Too many requests in batch (max 100).", "badRequest");
+    const out = `batch_${Math.random().toString(36).slice(2)}`;
+    const responses = await Promise.all(
+      parts.map(async (part) => {
+        const [outer, ...rest] = part.split(/\r?\n\r?\n/);
+        const contentId = outer!.match(/content-id:\s*<?([^>\r\n]+)>?/i)?.[1];
+        const inner = rest.join("\r\n\r\n");
+        const [head, ...bodyParts] = inner.split(/\r?\n\r?\n/);
+        const [requestLine, ...headerLines] = head!.split(/\r?\n/);
+        const [method, target] = requestLine!.trim().split(/\s+/);
+        const headers = new Headers({ authorization: c.req.header("authorization") ?? "" });
+        for (const line of headerLines) {
+          const i = line.indexOf(":");
+          if (i > 0) headers.set(line.slice(0, i).trim(), line.slice(i + 1).trim());
+        }
+        const body = bodyParts.join("\r\n\r\n").trim();
+        const url = new URL(target ?? "/", this.baseUrl);
+        const res = await this.fetch(new Request(`${this.baseUrl}${url.pathname}${url.search}`, {
+          method, headers, body: ["GET", "HEAD", "DELETE"].includes(method ?? "") || !body ? undefined : body,
+        }));
+        return [
+          `--${out}`,
+          "Content-Type: application/http",
+          ...(contentId ? [`Content-ID: <response-${contentId}>`] : []),
+          "",
+          `HTTP/1.1 ${res.status} ${res.statusText || "OK"}`,
+          `Content-Type: ${res.headers.get("content-type") ?? "application/json; charset=UTF-8"}`,
+          "",
+          await res.text(),
+        ].join("\r\n");
+      }),
+    );
+    return c.body([...responses, `--${out}--`, ""].join("\r\n"), 200, { "Content-Type": `multipart/mixed; boundary=${out}` });
   }
 
   // ---------- authorize ----------
@@ -712,6 +757,26 @@ ${buttons}
     });
   }
 
+  /** Legacy v1 shape: issued_to / user_id / verified_email, numbers and booleans rather than strings. */
+  private tokeninfoV1(c: C) {
+    const token = c.req.query("access_token");
+    if (!token) return this.tokeninfo(c);
+    const rec = this.accessTokens().get(token);
+    if (!rec || rec.expiresAt <= Date.now()) return oauthError(c, 400, "invalid_token", "Invalid Value");
+    const meta = this.tokens.get(token);
+    const user = this.gs.users.findOneBy("email", rec.email)!;
+    const emailScope = rec.scopes.some((s) => s === "email" || s === g("userinfo.email"));
+    return c.json({
+      issued_to: meta?.clientId ?? "",
+      audience: meta?.clientId ?? "",
+      user_id: user.uid,
+      scope: rec.scopes.join(" "),
+      expires_in: Math.max(0, Math.floor((rec.expiresAt - Date.now()) / 1000)),
+      ...(emailScope ? { email: this.shownEmail(user.email), verified_email: user.email_verified } : {}),
+      access_type: meta?.accessType ?? "online",
+    });
+  }
+
   private userinfo(c: C, path: string) {
     const a = this.authed(c, USERINFO);
     if (a instanceof Response) {
@@ -722,7 +787,7 @@ ${buttons}
     const profile = a.scopes.some((s) => s === "profile" || s === g("userinfo.profile"));
     const prof = profile ? { name: u.name, given_name: u.given_name, family_name: u.family_name, picture: u.picture ?? DEFAULT_PICTURE } : {};
     const hd = u.hd ? { hd: u.hd } : {};
-    if (path === "/oauth2/v2/userinfo") {
+    if (path === "/oauth2/v2/userinfo" && !this.config.emulate_compat) {
       // v2 is the legacy shape: id / verified_email instead of sub / email_verified.
       return c.json({ id: u.uid, ...(email ? { email: this.shownEmail(u.email), verified_email: u.email_verified } : {}), ...prof, ...hd });
     }

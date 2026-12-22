@@ -272,7 +272,23 @@ calendar_events:
     end_date_time: 2027-01-10T09:30:00Z
 ```
 
-`labels` and `calendars` are accepted too, in emulate's format.
+`labels`, `calendars` and `drive_items` are accepted too, in emulate's format. emulate's own seed files work
+unchanged: a top-level `google:` key and `oauth_clients` instead of `clients` are both read.
+
+### Coming from emulate
+
+The CLI also accepts emulate's command line, so an app that starts emulate can start oauthbox instead:
+
+```bash
+oauthbox start --service google --port 4002 --seed emulate.config.yaml --issuer self --emulate-compat
+```
+
+- `--issuer self` makes the ID token's `iss` the simulator's URL, as emulate does.
+- `--emulate-compat` makes `/oauth2/v2/userinfo` answer with emulate's OIDC fields (`sub`, `email_verified`)
+  instead of Google's legacy `id` and `verified_email`. Use it for code that was written against emulate.
+- `--auto-approve` skips the consent page.
+
+The same switches exist in the seed file as `issuer`, `emulate_compat` and `auto_approve`.
 
 ## Control API
 
@@ -303,6 +319,8 @@ Google's paths, one port.
 | `GET /v1/userinfo`, `/oauth2/v3/userinfo` | OIDC shape |
 | `GET /oauth2/v2/userinfo` | Legacy shape: `id`, `verified_email` |
 | `GET/POST /tokeninfo` | ID token claims as strings, or access token info |
+| `GET /oauth2/v1/tokeninfo` | Legacy access-token info (`issued_to`, `user_id`, `verified_email`) |
+| `POST /batch/gmail/v1`, `/batch/calendar/v3`, `/batch` | Google's HTTP batch (multipart/mixed, up to 100 requests) |
 | `POST /revoke` | Revokes the whole grant |
 | `/gmail/v1/users/me/...` | profile, messages, threads, labels, drafts, history, settings |
 | `/calendar/v3/...` | calendarList, events list (with `syncToken`), get, insert, patch, update, delete, freeBusy |
