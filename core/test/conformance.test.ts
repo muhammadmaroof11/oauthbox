@@ -1,0 +1,66 @@
+// Google's own Node libraries against the simulator, through the oauthbox/testing helper.
+import { beforeAll, afterAll, beforeEach, describe, expect, it } from "vitest";
+import { OAuth2Client } from "google-auth-library";
+import { google as googleapis } from "googleapis";
+import { useGoogleMock } from "../src/testing.js";
+import { DEFAULT_CLIENT, Scenario } from "../src/index.js";
+
+const google = useGoogleMock({}, { beforeAll, afterAll, beforeEach });
+const SCOPES = ["openid", "email", "profile", "https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/calendar"];
+
+function client(tokens: Record<string, any>) {
+  const c = new OAuth2Client({ clientId: DEFAULT_CLIENT.clientId, clientSecret: DEFAULT_CLIENT.clientSecret, endpoints: google.endpoints });
+  c.setCredentials(tokens);
+  return c;
+}
+
+describe("google-auth-library", () => {
+  it("verifyIdToken accepts the ID token", async () => {
+    const tokens = await google.signIn({ scopes: SCOPES, nonce: "n1" });
+    const ticket = await client(tokens).verifyIdToken({ idToken: tokens.id_token, audience: DEFAULT_CLIENT.clientId });
+    expect(ticket.getPayload()).toMatchObject({ iss: "https://accounts.google.com", email: "alice@gmail.com", nonce: "n1" });
+  });
+
+  it.each([Scenario.ID_TOKEN_EXPIRED, Scenario.ID_TOKEN_WRONG_AUD, Scenario.ID_TOKEN_BAD_SIGNATURE])("verifyIdToken rejects %s", async (scenario) => {
+    const tokens = await google.signIn({ scopes: SCOPES, scenario });
+    await expect(client(tokens).verifyIdToken({ idToken: tokens.id_token, audience: DEFAULT_CLIENT.clientId })).rejects.toThrow();
+  });
+
+  it("exchanges a code with getToken", async () => {
+    const c = new OAuth2Client({ ...DEFAULT_CLIENT, endpoints: google.endpoints, redirectUri: DEFAULT_CLIENT.redirectUri });
+    const url = c.generateAuthUrl({ access_type: "offline", scope: SCOPES, login_hint: "bob" });
+    const back = new URL((await fetch(`${url}&scenario=success`, { redirect: "manual" })).headers.get("location")!);
+    const { tokens } = await c.getToken(back.searchParams.get("code")!);
+    expect(tokens.refresh_token).toMatch(/^1\/\//);
+  });
+
+  it("refreshes an expired token on a 401, and fails cleanly after revocation", async () => {
+    const c = client(await google.signIn({ scopes: SCOPES }));
+    const gmail = googleapis.gmail({ version: "v1", auth: c, rootUrl: google.rootUrl });
+    await google.advanceTime(3600);
+    expect((await gmail.users.getProfile({ userId: "me" })).data.emailAddress).toBe("alice@gmail.com");
+    // Once it knows expiry_date, google-auth-library no longer refreshes on a 401 (unless forceRefreshOnFailure).
+    await google.nextScenario(Scenario.REVOKED_IN_GOOGLE_SETTINGS);
+    await expect(gmail.users.getProfile({ userId: "me" })).rejects.toMatchObject({ status: 401 });
+    await expect(c.refreshAccessToken()).rejects.toThrow(/invalid_grant/);
+  });
+});
+
+describe("googleapis", () => {
+  it("Gmail: labels, and a rate limit surfaces as a 429", async () => {
+    const gmail = googleapis.gmail({ version: "v1", auth: client(await google.signIn({ scopes: SCOPES })), rootUrl: google.rootUrl });
+    expect((await gmail.users.labels.list({ userId: "me" })).data.labels!.map((l) => l.id)).toContain("INBOX");
+    await google.nextScenario(Scenario.GMAIL_RATE_LIMITED);
+    await expect(gmail.users.messages.list({ userId: "me" }, { retry: false })).rejects.toMatchObject({ status: 429 });
+  });
+
+  it("Calendar: incremental sync, then 410 on an expired sync token", async () => {
+    const cal = googleapis.calendar({ version: "v3", auth: client(await google.signIn({ scopes: SCOPES })), rootUrl: google.rootUrl });
+    const first = await cal.events.list({ calendarId: "primary" });
+    await cal.events.insert({ calendarId: "primary", requestBody: { summary: "Demo", start: { dateTime: "2030-02-01T10:00:00Z" }, end: { dateTime: "2030-02-01T11:00:00Z" } } });
+    const delta = await cal.events.list({ calendarId: "primary", syncToken: first.data.nextSyncToken! });
+    expect(delta.data.items!.map((e) => e.summary)).toEqual(["Demo"]);
+    await google.nextScenario(Scenario.CALENDAR_SYNC_TOKEN_EXPIRED);
+    await expect(cal.events.list({ calendarId: "primary", syncToken: delta.data.nextSyncToken! })).rejects.toMatchObject({ status: 410 });
+  });
+});

@@ -6,3 +6,9 @@ __pycache__/
 .pytest_cache/
 # Built from core/ by core/build-bundle.mjs
 python/src/oauthbox/_server/
+# Copied in by core/package.json prepack
+core/LICENSE
+core/NOTICE
+core/THIRD_PARTY_NOTICES.md
+core/README.md
+*.tgz

@@ -9,7 +9,7 @@ expired ID token, revoked refresh token, rate limit, sync token gone...) and see
 Not affiliated with or endorsed by Google. Built on [emulate](https://github.com/vercel-labs/emulate)'s
 Google package (Apache-2.0), used unmodified as a library; see `NOTICE` and `THIRD_PARTY_NOTICES.md`.
 
-- [Install](#install) · [Quickstart](#quickstart-python) · [pytest](#pytest) · [Django allauth](#django-allauth)
+- [Install](#install) · [Quickstart](#quickstart-python) · [pytest](#pytest) · [Django allauth](#django-allauth) · [Node and TypeScript](#node-and-typescript)
 - [Scenarios](#scenarios) · [Seed file](#seed-file) · [Control API](#control-api) · [Endpoints](#endpoints)
 - [How faithful is it?](#how-faithful-is-it) · [Development](#development)
 
@@ -137,6 +137,45 @@ def test_matching_email_links_to_the_existing_account(client, google, django_use
 
 A complete Django site with 22 allauth scenario tests, plus Google's own Gmail and Calendar quickstarts run
 unmodified, lives in the companion testbed repository (`google-auth-lab-testbed`).
+
+## Node and TypeScript
+
+```bash
+npm install --save-dev oauthbox      # Node 20+
+npx oauthbox --port 4000             # or run the server on its own
+```
+
+In Vitest or Jest, `useGoogleMock()` starts one simulator per test file and resets it before each test:
+
+```ts
+import { beforeAll, afterAll, beforeEach, it, expect } from "vitest";
+import { OAuth2Client } from "google-auth-library";
+import { google as googleapis } from "googleapis";
+import { useGoogleMock } from "oauthbox/testing";
+import { DEFAULT_CLIENT, Scenario } from "oauthbox";
+
+// Jest, or Vitest with globals: true, can leave out the second argument.
+const google = useGoogleMock({ seed: "google-mock.yaml" }, { beforeAll, afterAll, beforeEach });
+
+it("handles a Gmail rate limit", async () => {
+  const tokens = await google.signIn({ user: "alice", scopes: ["openid", "email", "https://www.googleapis.com/auth/gmail.readonly"] });
+  const auth = new OAuth2Client({ ...DEFAULT_CLIENT, endpoints: google.endpoints });   // token, certs, revoke URLs
+  auth.setCredentials(tokens);
+  const gmail = googleapis.gmail({ version: "v1", auth, rootUrl: google.rootUrl });
+
+  await google.nextScenario(Scenario.GMAIL_RATE_LIMITED);
+  await expect(gmail.users.messages.list({ userId: "me" }, { retry: false })).rejects.toMatchObject({ status: 429 });
+});
+```
+
+Outside a test runner, `const google = await startGoogleMock({ port: 0, seed })` gives the same object; call
+`google.stop()` when done. It has `url`, `endpoints`, `rootUrl`, `signIn()`, `nextScenario()`,
+`setScenario()`, `clearScenarios()`, `advanceTime()`, `reset()`, `requests()` and `addUser()`.
+
+Unlike the Python package, nothing is patched in Node. Pass `endpoints` to `OAuth2Client` and `rootUrl` to
+each `googleapis` service, or set it once with `googleapis.options({ rootUrl: google.rootUrl })`.
+google-auth-library stops refreshing on a 401 once it knows the token's `expiry_date`, unless you set
+`forceRefreshOnFailure: true`. So after `advanceTime()` your app sees the 401, as it would with Google.
 
 ## Scenarios
 
@@ -301,3 +340,4 @@ Not in v1: One Tap, Drive, People API, push notifications (`watch`), the device 
 - `python/`: the pip package.
 - `scripts/verify`: typecheck, core tests, the JS bundle, then the Python conformance tests with `google-auth` and `google-api-python-client`.
 - `scripts/build-wheels`: six platform wheels with a Bun-compiled server, the pure wheel and the sdist, in `python/dist`.
+- `.github/workflows/ci.yml`: tests, and each platform wheel tested on its own OS. `release.yml`: PyPI and npm on a `v*` tag. See `RELEASING.md`.

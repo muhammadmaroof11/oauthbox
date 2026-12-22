@@ -16,7 +16,7 @@ SCOPES = ("openid", "email", "profile", GMAIL, CAL)
 
 def test_scenario_names_match_the_core(google):
     ts = (Path(__file__).parents[2] / "core/src/scenarios.ts").read_text()
-    names = re.findall(r'^\s+"([a-z0-9_]+)",$', ts.split("] as const")[0], re.M)
+    names = re.findall(r'^\s+"([a-z0-9_]+)",\s*$', ts.split("] as const")[0], re.M)
     assert tuple(names) == SCENARIOS
     assert google._control("GET", "/scenarios")["scenarios"] == list(SCENARIOS)
 

@@ -120,9 +120,10 @@ When several of these are set, the most specific wins: a per-request override, t
 - **Standalone binary: done (2026-12-22).** `core/build-bundle.mjs` writes the JS bundle to `python/src/oauthbox/_server/` (git ignores it); with `--binary <bun target>` it also compiles `_server/bin/oauthbox[.exe]` with Bun (a dev dependency in core). `scripts/build-wheels` makes six platform wheels (macOS x64/arm64, manylinux x64/aarch64, musllinux x64, win_amd64; 66 to 78 MB each, under PyPI's 100 MB limit), plus the pure wheel and sdist, which use Node. Python prefers the binary; `OAUTHBOX_NODE` forces Node. Tested without Node: macOS x64, manylinux x64 (python:3.12-slim) and musllinux x64 (python:3.12-alpine, needs `apk add libstdc++ libgcc`) wheels, all tests pass. Not yet run: Windows, macOS arm64, Linux aarch64. emulate's font reads are replaced at bundle time, so no font files ship.
 - **Responses checked against Google's docs (2026-12-22):** see "How faithful is it?" in README.md for what is verified and what is best effort.
 
+- **npm package and CI: done (2026-12-22).** `oauthbox` on npm is `core/`: `startGoogleMock()` returns control methods, `signIn()`, and `endpoints` / `rootUrl` for google-auth-library and googleapis; `oauthbox/testing` has `useGoogleMock()` for Vitest and Jest. `core/test/conformance.test.ts` runs google-auth-library and googleapis against it. `.github/workflows/ci.yml` tests every platform wheel on its own OS; `release.yml` publishes to PyPI and npm with trusted publishing on a `v*` tag (setup in RELEASING.md). Neither workflow has run yet: the repo has no remote. actionlint passes.
+
 ## Next steps
 
-1. CI (GitHub Actions): run `scripts/verify`, build wheels with `scripts/build-wheels`, test each wheel on its own OS (Windows and ARM wheels are untested so far). Publish to PyPI from Maroof's other machine.
+1. On Maroof's other machine: push to GitHub, watch the first CI run (Windows, macOS arm64 and Linux aarch64 wheels have never run), do the one-time setup in RELEASING.md, tag v0.1.0.
 2. Capture real responses from a throwaway Google Cloud test project for the best-effort items in README.md.
-3. npm package (`startGoogleMock()` exists) with a Vitest/Jest helper; Node conformance tests with `google-auth-library` and `googleapis`; Docker image.
-4. Flask and FastAPI examples. Later: Drive, People API, One Tap; report allauth's email-change behaviour upstream.
+3. Docker image; Flask and FastAPI examples. Later: Drive, People API, One Tap; report allauth's email-change behaviour upstream.
