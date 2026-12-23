@@ -122,6 +122,8 @@ When several of these are set, the most specific wins: a per-request override, t
 
 - **npm package and CI: done (2026-12-22).** `oauthbox` on npm is `core/`: `startGoogleMock()` returns control methods, `signIn()`, and `endpoints` / `rootUrl` for google-auth-library and googleapis; `oauthbox/testing` has `useGoogleMock()` for Vitest and Jest. `core/test/conformance.test.ts` runs google-auth-library and googleapis against it. `.github/workflows/ci.yml` tests every platform wheel on its own OS; `release.yml` publishes to PyPI and npm with trusted publishing on a `v*` tag (setup in RELEASING.md). Neither workflow has run yet: the repo has no remote. actionlint passes.
 
+- **Tested against Inbox Zero (2026-12-23).** A Next.js app built against emulate; its own Playwright suite runs with oauthbox through `EMULATE_COMMAND` (see `../google-auth-lab-testbed/README.md`). 33 of 35 tests pass, against 34 with its own emulator. The one oauthbox-only failure is an Inbox Zero test-helper bug that emulate's lax auth hides. Added for it: emulate seed and CLI compatibility, `--issuer`, `--emulate-compat`, `--log`, Gmail batch, multipart upload URLs, v1 tokeninfo.
+
 ## Next steps
 
 1. On Maroof's other machine: push to GitHub, watch the first CI run (Windows, macOS arm64 and Linux aarch64 wheels have never run), do the one-time setup in RELEASING.md, tag v0.1.0.

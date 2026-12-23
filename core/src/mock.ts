@@ -206,6 +206,7 @@ export class GoogleMock {
         status: res.status,
         scenario: this.scenarioUsed.get(req),
       });
+      if (this.config.log) console.error(`${req.method} ${url.pathname}${url.search} -> ${res.status}${this.scenarioUsed.get(req) ? ` [${this.scenarioUsed.get(req)}]` : ""}`);
     }
     return res;
   };
@@ -448,6 +449,29 @@ export class GoogleMock {
 
     this.calendarRoutes();
     for (const p of ["/batch/gmail/v1", "/batch/calendar/v3", "/batch"]) this.on("POST", p, (c) => this.batch(c));
+    for (const m of ["POST", "PUT"]) this.on(m, "/upload/gmail/*", (c) => this.gmailUpload(c));
+  }
+
+  /**
+   * Gmail's upload URLs. emulate reads only a bare RFC 822 body there, and has no upload route for draft updates.
+   * uploadType=multipart (multipart/related: JSON metadata, then the message) becomes the JSON body the API takes.
+   */
+  private async gmailUpload(c: C) {
+    const url = new URL(c.req.url);
+    const apiUrl = `${this.baseUrl}${url.pathname.replace(/^\/upload/, "")}${url.search}`;
+    const boundary = c.req.header("content-type")?.match(/multipart\/related;.*boundary="?([^";]+)"?/i)?.[1];
+    if (!boundary) return this.internal(c, { url: apiUrl });
+    const parts = (await c.req.raw.clone().text())
+      .split(`--${boundary}`).slice(1, -1)
+      .map((p) => p.replace(/^\r?\n/, "").split(/\r?\n\r?\n/))
+      .map(([head, ...body]) => ({ head: head ?? "", body: body.join("\r\n\r\n").replace(/\r?\n$/, "") }));
+    const metaPart = parts.find((p) => /application\/json/i.test(p.head));
+    const mail = parts.find((p) => p !== metaPart);
+    let meta: Record<string, any> = {};
+    try { meta = metaPart ? JSON.parse(metaPart.body) : {}; } catch { return googleError(c, 400, "Invalid JSON metadata.", "parseError"); }
+    const raw = mail ? Buffer.from(mail.body, "utf8").toString("base64url") : undefined;
+    const body = meta.message && typeof meta.message === "object" ? { ...meta, message: { ...meta.message, raw } } : { ...meta, raw };
+    return this.internal(c, { url: apiUrl, body: JSON.stringify(body), contentType: "application/json" });
   }
 
   /** Google's HTTP batch: multipart/mixed of application/http requests in, the same shape out (at most 100 parts). */

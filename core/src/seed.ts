@@ -29,6 +29,8 @@ export interface MockConfig {
    * /oauth2/v2/userinfo returns the OIDC fields (sub, email_verified) instead of Google's legacy id / verified_email.
    */
   emulate_compat?: boolean;
+  /** Print one line per request to stderr. */
+  log?: boolean;
   /** Seed the five built-in users (default true). */
   builtin_users?: boolean;
   users?: MockUser[];

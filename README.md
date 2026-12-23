@@ -287,6 +287,7 @@ oauthbox start --service google --port 4002 --seed emulate.config.yaml --issuer 
 - `--emulate-compat` makes `/oauth2/v2/userinfo` answer with emulate's OIDC fields (`sub`, `email_verified`)
   instead of Google's legacy `id` and `verified_email`. Use it for code that was written against emulate.
 - `--auto-approve` skips the consent page.
+- `--log` prints one line per request (method, path, status, scenario) to stderr.
 
 The same switches exist in the seed file as `issuer`, `emulate_compat` and `auto_approve`.
 
@@ -321,6 +322,7 @@ Google's paths, one port.
 | `GET/POST /tokeninfo` | ID token claims as strings, or access token info |
 | `GET /oauth2/v1/tokeninfo` | Legacy access-token info (`issued_to`, `user_id`, `verified_email`) |
 | `POST /batch/gmail/v1`, `/batch/calendar/v3`, `/batch` | Google's HTTP batch (multipart/mixed, up to 100 requests) |
+| `POST/PUT /upload/gmail/v1/...` | Upload URLs, with `uploadType=media` or `multipart` (JSON metadata plus the RFC 822 message) |
 | `POST /revoke` | Revokes the whole grant |
 | `/gmail/v1/users/me/...` | profile, messages, threads, labels, drafts, history, settings |
 | `/calendar/v3/...` | calendarList, events list (with `syncToken`), get, insert, patch, update, delete, freeBusy |

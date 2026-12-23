@@ -325,3 +325,21 @@ describe("batch", () => {
     expect(text).toContain("HTTP/1.1 404");
   });
 });
+
+describe("Gmail upload URLs", () => {
+  it("creates and updates a draft with uploadType=multipart", async () => {
+    const t = await login({ scope: "openid email https://www.googleapis.com/auth/gmail.modify" });
+    const b = "up";
+    const mime = (subject: string) =>
+      [`--${b}`, "Content-Type: application/json; charset=UTF-8", "", JSON.stringify({ message: {} }), `--${b}`, "Content-Type: message/rfc822", "",
+       `To: bob@acme.test\r\nSubject: ${subject}\r\nContent-Type: text/plain\r\n\r\nHello`, `--${b}--`, ""].join("\r\n");
+    const headers = { authorization: `Bearer ${t.access_token}`, "content-type": `multipart/related; boundary=${b}` };
+    const created = await fetch(`${sim.url}/upload/gmail/v1/users/me/drafts?uploadType=multipart`, { method: "POST", headers, body: mime("First") });
+    expect(created.status).toBe(200);
+    const { id } = (await created.json()) as any;
+    const updated = await fetch(`${sim.url}/upload/gmail/v1/users/me/drafts/${id}?uploadType=multipart`, { method: "PUT", headers, body: mime("Second") });
+    expect(updated.status).toBe(200);
+    const draft = (await (await api(`/gmail/v1/users/me/drafts/${id}`, t.access_token)).json()) as any;
+    expect(draft.message.payload.headers).toContainEqual({ name: "Subject", value: "Second" });
+  });
+});
