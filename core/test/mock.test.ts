@@ -479,3 +479,12 @@ describe("OAuth 2.1 mode", () => {
     }
   });
 });
+
+describe("access_token query parameter", () => {
+  it("is accepted like the Authorization header, on our routes and emulate's", async () => {
+    const t = await login();
+    expect(((await (await fetch(`${sim.url}/oauth2/v3/userinfo?access_token=${t.access_token}`)).json()) as any).email).toBe("alice@gmail.com");
+    expect((await fetch(`${sim.url}/gmail/v1/users/me/labels?access_token=${t.access_token}`)).status).toBe(200);
+    expect((await fetch(`${sim.url}/gmail/v1/users/me/labels?access_token=nope`)).status).toBe(401);
+  });
+});

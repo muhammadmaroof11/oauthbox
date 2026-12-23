@@ -297,8 +297,9 @@ export class GoogleMock {
     this.app.use(pattern, async (c, next) => (c.req.method === method && !c.req.header(INTERNAL) ? handler(c, next) : next()));
   }
 
+  /** The access token, from the Authorization header or, as Google also accepts, an access_token query parameter. */
   private bearer(c: C) {
-    return c.req.header("authorization")?.match(/^Bearer\s+(\S+)\s*$/i)?.[1];
+    return c.req.header("authorization")?.match(/^Bearer\s+(\S+)\s*$/i)?.[1] ?? c.req.query("access_token");
   }
 
   private authed(c: C, anyOf: string[]): { email: string; scopes: string[]; token: string } | Response {
@@ -481,6 +482,13 @@ export class GoogleMock {
     app.use("*", async (c, next) => {
       const path = new URL(c.req.url).pathname;
       if (c.req.header(INTERNAL) || !/^\/(upload\/)?(gmail|calendar)\/|^\/oauth2\/v[123]\/userinfo|^\/v1\/userinfo|^\/userinfo\/v2\/me/.test(path)) return next();
+      // emulate reads only the Authorization header: move an access_token query parameter there.
+      const queryToken = c.req.header("authorization") ? undefined : c.req.query("access_token");
+      if (queryToken) {
+        const headers = new Headers(c.req.raw.headers);
+        headers.set("authorization", `Bearer ${queryToken}`);
+        (c.req as { raw: Request }).raw = new Request(c.req.raw, { headers });
+      }
       // Answer bad tokens here so every API gives the same 401 body (emulate's routes word it differently).
       const guarded = (async () => (/userinfo/.test(path) || !(this.authed(c, []) instanceof Response) ? next() : this.authed(c, []))) as Next;
       return this.apiScenario(c, guarded);
