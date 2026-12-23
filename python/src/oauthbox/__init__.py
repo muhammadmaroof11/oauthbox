@@ -144,6 +144,14 @@ class GoogleMock:
         return self.exchange_code(back["code"], client_id=client_id, client_secret=client_secret,
                                   redirect_uri=redirect_uri, code_verifier=verifier)
 
+    def gsi_credential(self, user: str = "alice", *, client_id: str = DEFAULT_CLIENT["client_id"],
+                       nonce: Optional[str] = None, scenario: str = "success") -> str:
+        """The ID token ("credential") the Sign in with Google button or One Tap hands to your page or login_uri."""
+        body = {"client_id": client_id, "email": user, "scenario": scenario, **({"nonce": nonce} if nonce else {})}
+        res = self.http.post(f"{self.url}/gsi/credential", json=body)
+        res.raise_for_status()
+        return res.json()["credential"]
+
     # ---- Google client libraries ---------------------------------------
     def credentials(self, tokens: dict, *, client_id: str = DEFAULT_CLIENT["client_id"],
                     client_secret: str = DEFAULT_CLIENT["client_secret"]):

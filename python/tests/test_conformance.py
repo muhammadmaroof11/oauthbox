@@ -163,3 +163,11 @@ def test_intercept_reroutes_hard_coded_google_urls(google):
         assert httpx.get("https://gmail.googleapis.com/gmail/v1/users/me/profile", headers=headers).json()["emailAddress"] == "alice@gmail.com"
         assert requests.get("https://accounts.google.com/.well-known/openid-configuration").json()["issuer"] == "https://accounts.google.com"
     assert requests.adapters.HTTPAdapter.send is real_send  # undone on exit
+
+
+def test_gsi_credential_verifies_like_a_button_sign_in(google):
+    credential = google.gsi_credential("bob", nonce="n2")
+    claims = id_token.verify_oauth2_token(credential, GoogleRequest(), DEFAULT_CLIENT["client_id"])
+    assert claims["email"] == "bob@acme.test" and claims["nonce"] == "n2" and "jti" in claims
+    with pytest.raises(ValueError):
+        id_token.verify_oauth2_token(google.gsi_credential(scenario=Scenario.ID_TOKEN_BAD_SIGNATURE), GoogleRequest(), DEFAULT_CLIENT["client_id"])

@@ -176,7 +176,7 @@ it("handles a Gmail rate limit", async () => {
 Outside a test runner, `const google = await startGoogleMock({ port: 0, seed })` gives the same object; call
 `google.stop()` when done. It has `url`, `endpoints`, `rootUrl`, `signIn()`, `nextScenario()`,
 `setScenario()`, `clearScenarios()`, `advanceTime()`, `reset()`, `requests()`, `addUser()`,
-`approveDevice()`, `addServiceAccount()`, `serviceAccountKey()` and `intercept()`.
+`approveDevice()`, `addServiceAccount()`, `serviceAccountKey()`, `intercept()` and `routeGoogle()`.
 
 By default nothing is patched in Node. Pass `endpoints` to `OAuth2Client` and `rootUrl` to each `googleapis`
 service, or set it once with `googleapis.options({ rootUrl: google.rootUrl })`.
@@ -198,7 +198,7 @@ google-auth-library stops refreshing on a 401 once it knows the token's `expiry_
 | Device (`/device/code`, then polling with `urn:ietf:params:oauth:grant-type:device_code`) | TVs, CLIs | Yes. Only the scopes Google allows for devices; approve on `/device` or with `approve_device()` |
 | Service account JWT (`urn:ietf:params:oauth:grant-type:jwt-bearer`) | server-to-server | Yes. Key files from `add_service_account()`, domain-wide delegation with `sub`, ID tokens with `target_audience` |
 | OAuth 2.1 rules (PKCE S256 required, no implicit) | stricter clients | With `oauth21: true` or `--oauth21`. Google itself follows OAuth 2.0 |
-| One Tap / "Sign in with Google" button | many websites | Not yet |
+| "Sign in with Google" button and One Tap (Google Identity Services) | many websites | Yes. See below |
 
 There is no OAuth 2.2. Apps differ in two ways: OAuth 2.0 versus the stricter 2.1 draft, and which of Google's
 endpoint URLs they call. oauthbox answers all of these URLs, each with its own response fields:
@@ -227,6 +227,39 @@ gmail = google.build("gmail", "v1", credentials=creds.with_subject("alice@gmail.
 Device flow: `POST {url}/device/code` with `client_id` and `scope`, then `google.approve_device(user_code, user="bob")`
 in place of the person typing the code, then poll `/token`. Set `device_poll_interval: 0` in the seed file to poll
 without waiting in tests.
+
+## Sign in with Google button and One Tap
+
+Sites load `https://accounts.google.com/gsi/client`. oauthbox serves a stand-in at `/gsi/client` with the same
+`google.accounts.id` and `google.accounts.oauth2` API. It covers:
+
+- `initialize`, `renderButton` and `prompt` (One Tap)
+- the `g_id_onload` / `g_id_signin` HTML attributes
+- popup mode with a JavaScript callback, and redirect mode posting `credential` and `g_csrf_token` to `login_uri`
+- the token client and the code client. Codes are exchanged at `/token` with `redirect_uri=postmessage`, as with Google.
+
+Instead of Google's account chooser it shows an in-page dialog. The dialog has a "Continue as …" button per user
+and a scenario dropdown.
+
+In Playwright, serve Google's script URL from the simulator:
+
+```ts
+await google.routeGoogle(page);   // page or browser context
+await page.goto(appUrl);
+await page.getByRole("button", { name: "Sign in with Google" }).click();
+await page.getByRole("dialog", { name: /Sign in with Google/ }).getByRole("button", { name: "Continue as Bob Member" }).click();
+```
+
+To test only the backend, ask for a credential directly and post it where the button would:
+
+```python
+credential = google.gsi_credential("bob", nonce="n1", scenario=Scenario.ID_TOKEN_EXPIRED)
+client.cookies["g_csrf_token"] = "x"
+client.post("/accounts/google/login/token/", {"credential": credential, "g_csrf_token": "x"})   # django-allauth's One Tap view
+```
+
+The credential is an ID token with the button's claims: `nonce`, `nbf` and `jti`, and no `at_hash`. The ID-token
+scenarios and the consent scenarios apply to it.
 
 ## Scenarios
 
@@ -370,6 +403,7 @@ Google's paths, one port.
 | `GET /oauth2/v1/certs` | kid to X.509 certificate PEM, as google-auth and allauth read it |
 | `GET /o/oauth2/v2/auth` | Consent page with users, a scenario dropdown and Deny; or headless with `login_hint` + `scenario` |
 | `POST /token` (and the older token paths above) | `ya29.` access tokens, `1//` refresh tokens, `expires_in` 3599; `client_secret_post` or `_basic`; authorization code, refresh, device and JWT-bearer grants |
+| `GET /gsi/client`, `POST /gsi/credential`, `/gsi/token`, `/gsi/code` | Sign in with Google button, One Tap, GIS token and code clients |
 | `POST /device/code` | Device flow: `device_code`, `user_code`, `verification_url`, `expires_in` 1800, `interval` |
 | `GET /v1/userinfo`, `/oauth2/v3/userinfo` | OIDC shape |
 | `GET /oauth2/v2/userinfo` | Legacy shape: `id`, `verified_email` |
@@ -406,7 +440,10 @@ Not documented by Google, so written from what client libraries and developers r
 Google's docs show an older ID token example with `"email_verified": "true"` as a string. Current tokens use a
 boolean, and so does oauthbox.
 
-Not in v1: One Tap, Drive, People API, push notifications (`watch`).
+Not in v1: Drive, People API, push notifications (`watch`).
+
+The Sign in with Google stand-in follows Google's GIS JavaScript reference for the API and the credential's
+claims. Its chooser looks nothing like Google's, and FedCM is not simulated.
 
 The device-flow, service-account and implicit-flow fields and errors follow Google's guides for each flow. One
 exception: Google does not document the body for an expired device code. oauthbox answers `expired_token`, as RFC 8628 does.
