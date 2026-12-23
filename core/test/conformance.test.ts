@@ -140,3 +140,14 @@ describe("googleapis Drive", () => {
     await expect(drive.files.get({ fileId: "missing" })).rejects.toMatchObject({ status: 404 });
   });
 });
+
+describe("googleapis People", () => {
+  it("creates and searches contacts", async () => {
+    const people = googleapis.people({ version: "v1", auth: client(await google.signIn({ scopes: ["openid", "https://www.googleapis.com/auth/contacts"] })), rootUrl: google.rootUrl });
+    await people.people.createContact({ requestBody: { names: [{ givenName: "Margaret", familyName: "Hamilton" }], emailAddresses: [{ value: "mh@apollo.test" }] } });
+    const found = await people.people.searchContacts({ query: "marg", readMask: "emailAddresses" });
+    expect(found.data.results![0]!.person!.emailAddresses![0]!.value).toBe("mh@apollo.test");
+    const conns = await people.people.connections.list({ resourceName: "people/me", personFields: "names" });
+    expect(conns.data.totalItems).toBe(1);
+  });
+});

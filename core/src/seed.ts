@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 import type { GoogleSeedConfig, GoogleSeedUser } from "@emulators/google";
 import type { ScenarioName } from "./scenarios.js";
+import type { MockContact } from "./people.js";
 
 export interface MockUser extends GoogleSeedUser {
   /** Google's 21-digit subject. Derived from the email when left out, so it is stable across restarts. */
@@ -59,6 +60,8 @@ export interface MockConfig {
   calendars?: GoogleSeedConfig["calendars"];
   calendar_events?: GoogleSeedConfig["calendar_events"];
   drive_items?: GoogleSeedConfig["drive_items"];
+  /** Contacts (People API), per user. */
+  contacts?: MockContact[];
 }
 
 export const BUILTIN_USERS: MockUser[] = [

@@ -46,6 +46,9 @@ export const SCENARIOS = [
   "drive_rate_limited",
   "drive_storage_quota_exceeded",
   "drive_file_not_found",
+  // Contacts (People API)
+  "contacts_sync_token_expired",
+  "contacts_rate_limited",
 ] as const;
 
 export type ScenarioName = (typeof SCENARIOS)[number];
@@ -66,6 +69,7 @@ export interface RequestInfo {
 
 const isGmail = (r: RequestInfo) => r.phase === "api" && /^\/(upload\/)?gmail\//.test(r.path);
 const isDrive = (r: RequestInfo) => r.phase === "api" && /^\/(upload\/)?drive\//.test(r.path);
+const isPeople = (r: RequestInfo) => r.phase === "api" && /^\/v1\/(people|otherContacts)/.test(r.path);
 const isCalendar = (r: RequestInfo) => r.phase === "api" && r.path.startsWith("/calendar/");
 const isEventsCollection = (r: RequestInfo) => /^\/calendar\/v3\/calendars\/[^/]+\/events$/.test(r.path);
 const tokenish = (r: RequestInfo) => r.phase === "token" || r.phase === "refresh";
@@ -115,6 +119,8 @@ export const APPLIES: Record<ScenarioName, (r: RequestInfo) => boolean> = {
   drive_rate_limited: isDrive,
   drive_storage_quota_exceeded: (r) =>
     isDrive(r) && (r.method === "POST" || r.method === "PATCH") && (r.path.startsWith("/upload/") || /\/files$|\/copy$/.test(r.path)),
+  contacts_sync_token_expired: (r) => isPeople(r) && r.query.has("syncToken"),
+  contacts_rate_limited: isPeople,
   drive_file_not_found: (r) => isDrive(r) && /\/files\/[^/]+$/.test(r.path) && !r.path.endsWith("/trash"),
 };
 

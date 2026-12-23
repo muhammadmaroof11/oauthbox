@@ -203,3 +203,17 @@ def test_drive_with_google_api_python_client(google):
     drive.files().delete(fileId=response["id"]).execute()
     changes = drive.changes().list(pageToken=token).execute()
     assert changes["changes"][0]["removed"] is True
+
+
+def test_contacts_with_google_api_python_client(google):
+    creds = google.credentials(google.sign_in(scopes=("openid", "profile", "https://www.googleapis.com/auth/contacts")))
+    people = google.build("people", "v1", credentials=creds)
+    assert people.people().get(resourceName="people/me", personFields="names").execute()["names"][0]["displayName"] == "Alice Example"
+    first = people.people().connections().list(resourceName="people/me", personFields="names", requestSyncToken=True).execute()
+    created = people.people().createContact(body={"names": [{"givenName": "Katherine", "familyName": "Johnson"}]}).execute()
+    delta = people.people().connections().list(resourceName="people/me", personFields="names", syncToken=first["nextSyncToken"]).execute()
+    assert [p["resourceName"] for p in delta["connections"]] == [created["resourceName"]]
+    google.next_scenario(Scenario.CONTACTS_SYNC_TOKEN_EXPIRED)
+    with pytest.raises(HttpError) as err:
+        people.people().connections().list(resourceName="people/me", personFields="names", syncToken=delta["nextSyncToken"]).execute()
+    assert err.value.resp.status == 400 and "EXPIRED_SYNC_TOKEN" in err.value.content.decode()

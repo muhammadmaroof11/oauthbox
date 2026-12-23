@@ -20,6 +20,7 @@ import { APPLIES, SCENARIOS, isScenario, type Phase, type RequestInfo, type Scen
 import { KeyRing, atHash, selfSignedCert } from "./keys.js";
 import { gsiClientScript } from "./gsi.js";
 import { driveRoutes } from "./drive.js";
+import { peopleRoutes } from "./people.js";
 import { clientsOf, subFor, usersOf, type MockConfig, type MockServiceAccount, type MockUser } from "./seed.js";
 
 type C = Context<AppEnv>;
@@ -124,6 +125,7 @@ export class GoogleMock {
   private devices = new Map<string, DeviceGrant>();
   private serviceAccounts = new Map<string, ServiceAccount>();
   private drive?: { reset(): void };
+  private people?: ReturnType<typeof peopleRoutes>;
 
   constructor(readonly config: MockConfig, readonly baseUrl: string) {}
 
@@ -182,6 +184,7 @@ export class GoogleMock {
       drive_items: this.config.drive_items,
     });
     for (const sa of this.config.service_accounts ?? []) this.addServiceAccount(sa);
+    this.people?.seed(this.config.contacts ?? []);
     this.baseline = this.store.snapshot();
   }
 
@@ -208,6 +211,8 @@ export class GoogleMock {
     this.requests.length = 0;
     this.devices.clear();
     this.drive?.reset();
+    this.people?.reset();
+    this.people?.seed(this.config.contacts ?? []);
     for (const sa of this.serviceAccounts.values()) this.addUsers([{ email: sa.email, name: sa.email, hd: "", sub: sa.clientId }]);
     this.userScenario.clear();
     for (const u of usersOf(this.config)) if (u.scenario) this.userScenario.set(u.email, u.scenario);
@@ -493,7 +498,7 @@ export class GoogleMock {
     // API scenarios run before every API handler, ours and emulate's.
     app.use("*", async (c, next) => {
       const path = new URL(c.req.url).pathname;
-      if (c.req.header(INTERNAL) || !/^\/(upload\/)?(gmail|calendar|drive)\/|^\/oauth2\/v[123]\/userinfo|^\/v1\/userinfo|^\/userinfo\/v2\/me/.test(path)) return next();
+      if (c.req.header(INTERNAL) || !/^\/(upload\/)?(gmail|calendar|drive)\/|^\/v1\/(people|otherContacts)|^\/oauth2\/v[123]\/userinfo|^\/v1\/userinfo|^\/userinfo\/v2\/me/.test(path)) return next();
       // emulate reads only the Authorization header: move an access_token query parameter there.
       const queryToken = c.req.header("authorization") ? undefined : c.req.query("access_token");
       if (queryToken) {
@@ -533,6 +538,7 @@ export class GoogleMock {
     this.drive = driveRoutes({
       on: (m, p, h) => this.on(m, p, h), authed: (c, s) => this.authed(c, s), gs: () => this.gs, baseUrl: this.baseUrl, googleError,
     });
+    this.people = peopleRoutes({ on: (m, p, h) => this.on(m, p, h), authed: (c, s) => this.authed(c, s), gs: () => this.gs });
     for (const p of ["/batch/gmail/v1", "/batch/calendar/v3", "/batch"]) this.on("POST", p, (c) => this.batch(c));
     for (const m of ["POST", "PUT"]) this.on(m, "/upload/gmail/*", (c) => this.gmailUpload(c));
   }
@@ -1227,6 +1233,13 @@ ${users.map((u) => `<button name="email" value="${escapeHtml(u.email)}">Continue
         const id = new URL(c.req.url).pathname.split("/").pop();
         return googleError(c, 404, `File not found: ${id}.`, "notFound", undefined, "global", { locationType: "parameter", location: "fileId" });
       }
+      // The People API answers in google.rpc style, with status and ErrorInfo details.
+      case "contacts_sync_token_expired":
+        return c.json({ error: { code: 400, message: "Sync token is expired. Clear local cache and retry call without the sync token.", status: "FAILED_PRECONDITION",
+          details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "EXPIRED_SYNC_TOKEN", domain: "people.googleapis.com" }] } }, 400);
+      case "contacts_rate_limited":
+        return c.json({ error: { code: 429, message: "Quota exceeded for quota metric 'Read requests' and limit 'Read requests per minute per user'.", status: "RESOURCE_EXHAUSTED",
+          details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "RATE_LIMIT_EXCEEDED", domain: "googleapis.com" }] } }, 429);
       case "calendar_event_conflict":
         return googleError(c, 409, "The requested identifier already exists.", "duplicate");
       default:

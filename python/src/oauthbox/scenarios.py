@@ -16,6 +16,8 @@ SCENARIOS = (
     "calendar_sync_token_expired", "calendar_event_conflict", "calendar_rate_limited",
     # Drive
     "drive_rate_limited", "drive_storage_quota_exceeded", "drive_file_not_found",
+    # Contacts (People API)
+    "contacts_sync_token_expired", "contacts_rate_limited",
 )
 
 

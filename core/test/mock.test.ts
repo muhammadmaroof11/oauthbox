@@ -644,3 +644,63 @@ describe("Drive scenarios", () => {
     expect((await api(`/drive/v3/files/${f.id}`, t)).status).toBe(200);
   });
 });
+
+describe("People API (Contacts)", () => {
+  const CONTACTS = "https://www.googleapis.com/auth/contacts";
+  const j = (t: string, path: string, init: RequestInit = {}) => api(path, t, init).then(async (r) => ({ status: r.status, body: (await r.json()) as any }));
+
+  it("people/me returns the signed-in profile", async () => {
+    const t = (await login({ scope: "openid email profile" })).access_token;
+    const me = (await j(t, "/v1/people/me?personFields=names,emailAddresses")).body;
+    expect(me.resourceName).toMatch(/^people\/\d{21}$/);
+    expect(me.names[0]).toMatchObject({ displayName: "Alice Example", metadata: { primary: true, source: { type: "PROFILE" } } });
+    expect(me.emailAddresses[0].value).toBe("alice@gmail.com");
+    const noMask = await j(t, "/v1/people/me");
+    expect([noMask.status, noMask.body.error.status]).toEqual([400, "INVALID_ARGUMENT"]);
+  });
+
+  it("creates, reads, updates with etag checks, searches and deletes contacts", async () => {
+    const t = (await login({ scope: `openid ${CONTACTS}` })).access_token;
+    const created = (await j(t, "/v1/people:createContact", { method: "POST", body: JSON.stringify({ names: [{ givenName: "Grace", familyName: "Hopper" }], emailAddresses: [{ value: "grace@navy.test" }] }) })).body;
+    expect(created).toMatchObject({ resourceName: expect.stringMatching(/^people\/c\d+$/), names: [{ displayName: "Grace Hopper" }] });
+    const got = (await j(t, `/v1/${created.resourceName}?personFields=names,metadata`)).body;
+    expect(got.metadata.sources[0]).toMatchObject({ type: "CONTACT", etag: created.etag });
+
+    const stale = await j(t, `/v1/${created.resourceName}:updateContact?updatePersonFields=names`, { method: "PATCH", body: JSON.stringify({ etag: "%old", names: [{ givenName: "G" }] }) });
+    expect([stale.status, stale.body.error.status]).toEqual([400, "FAILED_PRECONDITION"]);
+    const updated = (await j(t, `/v1/${created.resourceName}:updateContact?updatePersonFields=phoneNumbers`, { method: "PATCH", body: JSON.stringify({ etag: created.etag, phoneNumbers: [{ value: "+1 555 0100" }] }) })).body;
+    expect(updated.phoneNumbers[0].value).toBe("+1 555 0100");
+    expect(updated.names[0].displayName).toBe("Grace Hopper"); // fields not in updatePersonFields stay
+    expect(updated.etag).not.toBe(created.etag);
+
+    expect((await j(t, "/v1/people:searchContacts?query=&readMask=names")).body).toEqual({}); // warmup
+    const found = (await j(t, "/v1/people:searchContacts?query=hop&readMask=names,emailAddresses")).body;
+    expect(found.results[0].person.emailAddresses[0].value).toBe("grace@navy.test");
+    const batch = (await j(t, `/v1/people:batchGet?resourceNames=${created.resourceName}&resourceNames=people/c0&personFields=names`)).body;
+    expect(batch.responses.map((r: any) => r.httpStatusCode)).toEqual([200, 404]);
+
+    expect((await j(t, `/v1/${created.resourceName}:deleteContact`, { method: "DELETE" })).body).toEqual({});
+    expect((await j(t, `/v1/${created.resourceName}?personFields=names`)).status).toBe(404);
+  });
+
+  it("lists connections with sync tokens, including deletions, and refuses old tokens", async () => {
+    const t = (await login({ scope: `openid ${CONTACTS}` })).access_token;
+    const first = (await j(t, "/v1/people/me/connections?personFields=names&requestSyncToken=true")).body;
+    expect(first.nextSyncToken).toBeDefined();
+    const c1 = (await j(t, "/v1/people:createContact", { method: "POST", body: JSON.stringify({ names: [{ givenName: "Ada" }] }) })).body;
+    await j(t, `/v1/${c1.resourceName}:deleteContact`, { method: "DELETE" });
+    const delta = (await j(t, `/v1/people/me/connections?personFields=names&syncToken=${first.nextSyncToken}`)).body;
+    expect(delta.connections).toEqual([{ resourceName: c1.resourceName, etag: expect.any(String), metadata: { deleted: true } }]);
+    await control("/reset", {});
+    const t2 = (await login({ scope: `openid ${CONTACTS}` })).access_token;
+    const old = await j(t2, `/v1/people/me/connections?personFields=names&syncToken=${delta.nextSyncToken}`);
+    expect(old.body.error.details[0].reason).toBe("EXPIRED_SYNC_TOKEN");
+  });
+
+  it("otherContacts lists Gmail correspondents that are not contacts", async () => {
+    const t = (await login({ scope: `openid https://www.googleapis.com/auth/contacts.other.readonly https://www.googleapis.com/auth/gmail.modify` })).access_token;
+    await api("/gmail/v1/users/me/messages", t, { method: "POST", body: JSON.stringify({ from: "Linus <linus@kernel.test>", to: "alice@gmail.com", subject: "hi", body_text: "x" }) });
+    const other = (await j(t, "/v1/otherContacts?readMask=names,emailAddresses")).body;
+    expect(other.otherContacts).toContainEqual(expect.objectContaining({ emailAddresses: [expect.objectContaining({ value: "linus@kernel.test" })], names: [expect.objectContaining({ displayName: "Linus" })] }));
+  });
+});
