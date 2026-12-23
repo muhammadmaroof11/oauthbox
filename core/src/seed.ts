@@ -19,7 +19,23 @@ export interface MockClient {
   scenario?: ScenarioName;
 }
 
+export interface MockServiceAccount {
+  client_email: string;
+  project_id?: string;
+  /** Allow domain-wide delegation: a JWT `sub` claim may name any seeded user. */
+  domain_wide_delegation?: boolean;
+}
+
 export interface MockConfig {
+  /**
+   * OAuth 2.1 rules on top of Google's: PKCE with S256 is required for the code flow, and the implicit
+   * flow is refused. Google itself follows OAuth 2.0 (PKCE optional, implicit allowed).
+   */
+  oauth21?: boolean;
+  /** Service accounts; their JSON key files come from GET /__mock/service-accounts/{email}/key. */
+  service_accounts?: MockServiceAccount[];
+  /** Device flow: seconds a client must wait between polls (Google: 5). */
+  device_poll_interval?: number;
   /** `google` (default): ID tokens say iss=https://accounts.google.com. `self`: iss is the simulator's own URL, for generic OIDC clients. */
   issuer?: "google" | "self";
   /** Skip the consent page: sign in as login_hint, or the first user. */

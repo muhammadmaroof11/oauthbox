@@ -81,7 +81,7 @@ const posInt = (b: Buffer) => der(0x02, b[0]! & 0x80 ? Buffer.concat([Buffer.fro
 const utc = (d: Date) => der(0x17, Buffer.from(d.toISOString().replace(/[-:T]/g, "").slice(2, 14) + "Z"));
 const SHA256_RSA = seq(Buffer.from("06092a864886f70d01010b", "hex"), Buffer.from("0500", "hex"));
 
-function selfSignedCert(publicKey: KeyObject, privateKey: KeyObject) {
+export function selfSignedCert(publicKey: KeyObject, privateKey: KeyObject) {
   const name = seq(der(0x31, seq(Buffer.from("0603550403", "hex"), der(0x0c, Buffer.from("oauthbox")))));
   const now = Date.now();
   const tbs = seq(

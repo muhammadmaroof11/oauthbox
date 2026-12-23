@@ -14,9 +14,11 @@ import {
   type AppEnv,
 } from "@emulators/core";
 import { googlePlugin, getGoogleStore, seedFromConfig } from "@emulators/google";
+import { generateKeyPairSync, randomBytes, randomInt, type KeyObject } from "node:crypto";
+import { compactVerify, decodeJwt } from "jose";
 import { APPLIES, SCENARIOS, isScenario, type Phase, type RequestInfo, type ScenarioName } from "./scenarios.js";
-import { KeyRing, atHash } from "./keys.js";
-import { clientsOf, subFor, usersOf, type MockConfig, type MockUser } from "./seed.js";
+import { KeyRing, atHash, selfSignedCert } from "./keys.js";
+import { clientsOf, subFor, usersOf, type MockConfig, type MockServiceAccount, type MockUser } from "./seed.js";
 
 type C = Context<AppEnv>;
 const INTERNAL = "x-oauthbox-internal";
@@ -33,6 +35,11 @@ const g = (s: string) => `https://www.googleapis.com/auth/${s}`;
 const GMAIL_READ = ["https://mail.google.com/", g("gmail.modify"), g("gmail.readonly"), g("gmail.metadata"), g("gmail.compose")];
 const CAL_READ = [g("calendar"), g("calendar.readonly"), g("calendar.events"), g("calendar.events.readonly")];
 const CAL_WRITE = [g("calendar"), g("calendar.events")];
+// Scopes Google allows in the device flow (limited-input-device guide).
+const DEVICE_SCOPES = new Set(["openid", "email", "profile", g("userinfo.email"), g("userinfo.profile"), g("drive.appdata"), g("drive.file"), g("youtube"), g("youtube.readonly")]);
+const LEGACY_USERINFO = new Set(["/oauth2/v1/userinfo", "/oauth2/v2/userinfo", "/userinfo/v2/me"]);
+const JWT_BEARER = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 const USERINFO = ["openid", "email", "profile", g("userinfo.email"), g("userinfo.profile")];
 
 interface QueueEntry { name: ScenarioName; once: boolean; client_id?: string; user?: string; delay_ms?: number }
@@ -41,6 +48,8 @@ interface TokenMeta { email: string; clientId: string; bound?: ScenarioName; acc
 interface AccessRecord { email: string; scopes: string[]; expiresAt: number; refreshToken?: string }
 interface RefreshRecord { email: string; scope: string; clientId: string }
 interface PendingCode { created_at: number }
+interface DeviceGrant { clientId: string; scopes: string[]; userCode: string; createdAt: number; lastPoll?: number; status: "pending" | "approved" | "denied"; email?: string }
+interface ServiceAccount { email: string; clientId: string; keyId: string; projectId: string; privateKeyPem: string; publicKey: KeyObject; cert: string; delegation: boolean }
 export interface LoggedRequest { at: string; method: string; path: string; query: Record<string, string>; status: number; scenario?: string }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -107,6 +116,8 @@ export class GoogleMock {
   private seq = 0;
   private minSeq = 0;
   private scenarioUsed = new WeakMap<Request, string>();
+  private devices = new Map<string, DeviceGrant>();
+  private serviceAccounts = new Map<string, ServiceAccount>();
 
   constructor(readonly config: MockConfig, readonly baseUrl: string) {}
 
@@ -116,11 +127,17 @@ export class GoogleMock {
   private get gs() {
     return getGoogleStore(this.store);
   }
+  /** emulate's token maps, created here when emulate has not made them yet, so tokens we mint land in them. */
+  private dataMap<T>(key: string) {
+    let m = this.store.getData(key) as Map<string, T> | undefined;
+    if (!m) this.store.setData(key, (m = new Map<string, T>()));
+    return m;
+  }
   private accessTokens() {
-    return (this.store.getData("google.oauth.accessTokens") as Map<string, AccessRecord> | undefined) ?? new Map<string, AccessRecord>();
+    return this.dataMap<AccessRecord>("google.oauth.accessTokens");
   }
   private refreshTokens() {
-    return (this.store.getData("google.oauth.refreshTokens") as Map<string, RefreshRecord> | undefined) ?? new Map<string, RefreshRecord>();
+    return this.dataMap<RefreshRecord>("google.oauth.refreshTokens");
   }
   private pendingCodes() {
     return (this.store.getData("google.oauth.pendingCodes") as Map<string, PendingCode> | undefined) ?? new Map<string, PendingCode>();
@@ -182,6 +199,7 @@ export class GoogleMock {
     this.calChanges = [];
     this.minSeq = this.seq;
     this.requests.length = 0;
+    this.devices.clear();
     this.userScenario.clear();
     for (const u of usersOf(this.config)) if (u.scenario) this.userScenario.set(u.email, u.scenario);
   }
@@ -191,6 +209,10 @@ export class GoogleMock {
     const ms = seconds * 1000;
     for (const rec of this.accessTokens().values()) rec.expiresAt -= ms;
     for (const rec of this.pendingCodes().values()) rec.created_at -= ms;
+    for (const d of this.devices.values()) {
+      d.createdAt -= ms;
+      if (d.lastPoll) d.lastPoll -= ms;
+    }
   }
 
   /** Entry point for HTTP: runs the app and logs each request with the scenario it got. */
@@ -329,7 +351,7 @@ export class GoogleMock {
   }
 
   private async idToken(o: {
-    email: string; clientId: string; scopes: string[]; accessToken: string; nonce?: string; scenario?: ScenarioName;
+    email: string; clientId: string; scopes: string[]; accessToken?: string; nonce?: string; scenario?: ScenarioName;
   }) {
     const user = this.gs.users.findOneBy("email", o.email)!;
     const now = Math.floor(Date.now() / 1000);
@@ -343,7 +365,7 @@ export class GoogleMock {
       sub: user.uid,
       ...(user.hd ? { hd: user.hd } : {}),
       ...(has("email", g("userinfo.email")) ? { email: this.shownEmail(user.email), email_verified: user.email_verified } : {}),
-      at_hash: atHash(o.accessToken),
+      ...(o.accessToken ? { at_hash: atHash(o.accessToken) } : {}),
       ...(o.nonce ? { nonce: o.scenario === "id_token_nonce_mismatch" ? "not-" + o.nonce : o.nonce } : {}),
       ...(has("profile", g("userinfo.profile"))
         ? { name: user.name, picture: user.picture ?? DEFAULT_PICTURE, given_name: user.given_name, family_name: user.family_name }
@@ -413,9 +435,14 @@ export class GoogleMock {
       return this.approve(c, params, form.email ?? "", form.scenario || undefined);
     });
 
-    for (const p of ["/token", "/oauth2/v4/token", "/oauth2/token"]) this.on("POST", p, (c) => this.token(c));
+    // Every token URL Google has published: oauth2.googleapis.com/token, accounts.google.com/o/oauth2/token,
+    // www.googleapis.com/oauth2/v3/token and /oauth2/v4/token, and emulate's /oauth2/token.
+    for (const p of ["/token", "/o/oauth2/token", "/oauth2/v3/token", "/oauth2/v4/token", "/oauth2/token"]) this.on("POST", p, (c) => this.token(c));
     for (const p of ["/revoke", "/oauth2/revoke", "/o/oauth2/revoke"]) this.on("POST", p, (c) => this.revoke(c));
-    this.on("GET", "/oauth2/v1/tokeninfo", (c) => this.tokeninfoV1(c));
+    for (const p of ["/oauth2/v1/tokeninfo", "/oauth2/v2/tokeninfo"]) {
+      this.on("GET", p, (c) => this.tokeninfoV1(c));
+      this.on("POST", p, (c) => this.tokeninfoV1(c));
+    }
     for (const p of ["/tokeninfo", "/oauth2/v3/tokeninfo"]) {
       this.on("GET", p, (c) => this.tokeninfo(c));
       this.on("POST", p, (c) => this.tokeninfo(c));
@@ -424,13 +451,17 @@ export class GoogleMock {
     // API scenarios run before every API handler, ours and emulate's.
     app.use("*", async (c, next) => {
       const path = new URL(c.req.url).pathname;
-      if (c.req.header(INTERNAL) || !/^\/(upload\/)?(gmail|calendar)\/|^\/oauth2\/v[23]\/userinfo|^\/v1\/userinfo/.test(path)) return next();
+      if (c.req.header(INTERNAL) || !/^\/(upload\/)?(gmail|calendar)\/|^\/oauth2\/v[123]\/userinfo|^\/v1\/userinfo|^\/userinfo\/v2\/me/.test(path)) return next();
       // Answer bad tokens here so every API gives the same 401 body (emulate's routes word it differently).
       const guarded = (async () => (/userinfo/.test(path) || !(this.authed(c, []) instanceof Response) ? next() : this.authed(c, []))) as Next;
       return this.apiScenario(c, guarded);
     });
 
-    for (const p of ["/oauth2/v2/userinfo", "/oauth2/v3/userinfo", "/v1/userinfo"]) this.on("GET", p, (c) => this.userinfo(c, p));
+    // OIDC shape: /v1/userinfo (openidconnect.googleapis.com) and /oauth2/v3/userinfo.
+    // Legacy shape: /oauth2/v1/userinfo, /oauth2/v2/userinfo and /userinfo/v2/me (the "oauth2" v2 API).
+    for (const p of ["/oauth2/v1/userinfo", "/oauth2/v2/userinfo", "/userinfo/v2/me", "/oauth2/v3/userinfo", "/v1/userinfo"]) {
+      this.on("GET", p, (c) => this.userinfo(c, p));
+    }
 
     this.on("GET", "/gmail/v1/users/:userId/profile", (c) => {
       const a = this.authed(c, GMAIL_READ);
@@ -782,8 +813,8 @@ ${buttons}
   }
 
   /** Legacy v1 shape: issued_to / user_id / verified_email, numbers and booleans rather than strings. */
-  private tokeninfoV1(c: C) {
-    const token = c.req.query("access_token");
+  private async tokeninfoV1(c: C) {
+    const token = (await readParams(c.req.raw)).access_token;
     if (!token) return this.tokeninfo(c);
     const rec = this.accessTokens().get(token);
     if (!rec || rec.expiresAt <= Date.now()) return oauthError(c, 400, "invalid_token", "Invalid Value");
@@ -811,7 +842,7 @@ ${buttons}
     const profile = a.scopes.some((s) => s === "profile" || s === g("userinfo.profile"));
     const prof = profile ? { name: u.name, given_name: u.given_name, family_name: u.family_name, picture: u.picture ?? DEFAULT_PICTURE } : {};
     const hd = u.hd ? { hd: u.hd } : {};
-    if (path === "/oauth2/v2/userinfo" && !this.config.emulate_compat) {
+    if (LEGACY_USERINFO.has(path) && !(this.config.emulate_compat && path === "/oauth2/v2/userinfo")) {
       // v2 is the legacy shape: id / verified_email instead of sub / email_verified.
       return c.json({ id: u.uid, ...(email ? { email: this.shownEmail(u.email), verified_email: u.email_verified } : {}), ...prof, ...hd });
     }

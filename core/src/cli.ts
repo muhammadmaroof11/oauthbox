@@ -15,15 +15,16 @@ const { values: raw } = parseArgs({
     "auto-approve": { type: "boolean" },
     "emulate-compat": { type: "boolean" },
     log: { type: "boolean" },
+    oauth21: { type: "boolean" },
     help: { type: "boolean", short: "h" },
   },
 });
 
-const values = raw as { port: string; host: string; seed?: string; issuer?: string; "auto-approve"?: boolean; "emulate-compat"?: boolean; log?: boolean; help?: boolean };
+const values = raw as { port: string; host: string; seed?: string; issuer?: string; "auto-approve"?: boolean; "emulate-compat"?: boolean; log?: boolean; oauth21?: boolean; help?: boolean };
 
 if (values.help) {
   console.log(
-    "Usage: oauthbox [--port 4000] [--host 127.0.0.1] [--seed google-mock.yaml] [--issuer google|self] [--auto-approve] [--emulate-compat] [--log]\n" +
+    "Usage: oauthbox [--port 4000] [--host 127.0.0.1] [--seed google-mock.yaml] [--issuer google|self] [--auto-approve] [--emulate-compat] [--log] [--oauth21]\n" +
       "--port 0 picks a free port. The other flags override the seed file (see README).",
   );
   process.exit(0);
@@ -35,6 +36,7 @@ if (values.issuer === "self" || values.issuer === "google") config.issuer = valu
 if (values["auto-approve"]) config.auto_approve = true;
 if (values["emulate-compat"]) config.emulate_compat = true;
 if (values.log) config.log = true;
+if (values.oauth21) config.oauth21 = true;
 const running = await startGoogleMock({ port: Number(values.port), host: values.host, seed: config });
 // First line is machine-readable: the Python package waits for it.
 console.log(JSON.stringify({ event: "listening", url: running.url }));

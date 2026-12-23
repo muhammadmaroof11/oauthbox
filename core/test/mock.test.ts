@@ -343,3 +343,34 @@ describe("Gmail upload URLs", () => {
     expect(draft.message.payload.headers).toContainEqual({ name: "Subject", value: "Second" });
   });
 });
+
+describe("endpoint versions", () => {
+  it("accepts every published token URL", async () => {
+    for (const path of ["/token", "/o/oauth2/token", "/oauth2/v3/token", "/oauth2/v4/token", "/oauth2/token"]) {
+      const code = (await authorize()).searchParams.get("code")!;
+      const res = await post(path, { grant_type: "authorization_code", code, redirect_uri: CLIENT.redirect_uris[0]!, client_id: CLIENT.client_id, client_secret: CLIENT.client_secret });
+      expect([path, res.status]).toEqual([path, 200]);
+    }
+  });
+
+  it("answers each userinfo version with its own fields", async () => {
+    const t = await login();
+    for (const path of ["/v1/userinfo", "/oauth2/v3/userinfo"]) {
+      const u = (await (await api(path, t.access_token)).json()) as any;
+      expect(u).toMatchObject({ sub: expect.any(String), email_verified: true });
+      expect(u.id).toBeUndefined();
+    }
+    for (const path of ["/oauth2/v1/userinfo", "/oauth2/v2/userinfo", "/userinfo/v2/me"]) {
+      const u = (await (await api(path, t.access_token)).json()) as any;
+      expect(u).toMatchObject({ id: expect.any(String), verified_email: true, email: "alice@gmail.com" });
+      expect(u.sub).toBeUndefined();
+    }
+  });
+
+  it("answers legacy tokeninfo on v1 and v2, by GET or POST", async () => {
+    const t = await login();
+    const viaGet = (await (await fetch(`${sim.url}/oauth2/v1/tokeninfo?access_token=${t.access_token}`)).json()) as any;
+    const viaPost = (await (await post("/oauth2/v2/tokeninfo", { access_token: t.access_token })).json()) as any;
+    for (const info of [viaGet, viaPost]) expect(info).toMatchObject({ issued_to: CLIENT.client_id, user_id: expect.any(String), verified_email: true });
+  });
+});
