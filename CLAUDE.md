@@ -19,7 +19,7 @@ Design doc (full detail, tables, architecture diagram): https://claude.ai/artifa
 - **v1 priorities:** Gmail, Calendar and account linking, on top of the core sign-in flows.
 - **Not in v1:**
   - One Tap / Sign in with Google button flow (the "Continue as Alice" pop-up that sends an ID token straight to the backend). Listed as a later option.
-  - Contacts (People API) and Gmail/Calendar push notifications (`watch`). (Drive was added on 2026-12-23.)
+  - Gmail/Calendar push notifications (`watch`). (Drive and Contacts were added on 2026-12-23.)
 
 ## Architecture
 
@@ -128,10 +128,12 @@ When several of these are set, the most specific wins: a per-request override, t
 - **Login libraries (2026-12-23):** Authlib (Flask, FastAPI), Passport and Auth.js run against oauthbox in the testbed, with Google's real URLs, through `intercept()` (Python: requests/httpx/httplib2; Node: node:https and fetch). Table in the testbed README. Fixed for them: the access_token query parameter.
 - **Sign in with Google button / One Tap (2026-12-23):** `core/src/gsi.ts` serves a stand-in GIS client at `/gsi/client`; `/gsi/credential`, `/gsi/token`, `/gsi/code`. `routeGoogle(page)` for Playwright, `gsi_credential()` in Python. Tested in Chromium (testbed `node-libs/gis.test.mjs`) and with allauth's One Tap view.
 - **Drive v3 (2026-12-23):** `core/src/drive.ts` replaces emulate's Drive routes on the same store: search syntax, fields, uploads (media/multipart/resumable), copy, delete, trash, about, changes, permissions, 3 Drive scenarios (40 scenarios in all).
-- **Roadmap Maroof approved (2026-12-23):** 1) flows and versions (done), 2) more login libraries (done): Auth.js, Passport, Authlib with FastAPI and Flask (no Spring, no Laravel), 3) Google services: the Sign in with Google button / One Tap (done), then Drive (done), then Contacts, 4) accuracy against real Google once Maroof provides a throwaway Cloud project. Usefulness first, launch later. Commit each piece separately with its tests.
+- **Contacts / People API v1 (2026-12-23):** `core/src/people.ts`, own store (emulate has none). 42 scenarios in all.
+- **Roadmap Maroof approved (2026-12-23):** 1) flows and versions (done), 2) more login libraries (done): Auth.js, Passport, Authlib with FastAPI and Flask (no Spring, no Laravel), 3) Google services: the Sign in with Google button / One Tap (done), then Drive (done), then Contacts (done), 4) accuracy against real Google once Maroof provides a throwaway Cloud project. Usefulness first, launch later. Commit each piece separately with its tests.
 
 ## Next steps
 
+0. Step 4 of the roadmap waits on Maroof: a throwaway Google Cloud project to capture real responses.
 1. On Maroof's other machine: push to GitHub, watch the first CI run (Windows, macOS arm64 and Linux aarch64 wheels have never run), do the one-time setup in RELEASING.md, tag v0.1.0.
 2. Capture real responses from a throwaway Google Cloud test project for the best-effort items in README.md.
 3. Docker image; Flask and FastAPI examples. Later: Drive, People API, One Tap; report allauth's email-change behaviour upstream.

@@ -3,7 +3,7 @@
 Test "Sign in with Google", Gmail and Google Calendar code without a real Google account.
 
 oauthbox is a local server that speaks Google's OAuth 2.0 / OpenID Connect, Gmail API and Calendar API,
-with Google's paths and response shapes. You switch it into any of 40 scenarios (consent denied,
+with Google's paths and response shapes. You switch it into any of 42 scenarios (consent denied,
 expired ID token, revoked refresh token, rate limit, sync token gone...) and see what your app does.
 
 Not affiliated with or endorsed by Google. Built on [emulate](https://github.com/vercel-labs/emulate)'s
@@ -322,6 +322,9 @@ A queued scenario waits for a request it applies to, so a Gmail scenario is not 
 | `drive_rate_limited` | Drive | 403 `userRateLimitExceeded` (domain `usageLimits`) |
 | `drive_storage_quota_exceeded` | Drive create, upload, copy | 403 `storageQuotaExceeded` |
 | `drive_file_not_found` | Drive calls on one file | 404 "File not found: {id}." |
+| **Contacts** | | |
+| `contacts_sync_token_expired` | People calls with `syncToken` | 400 `FAILED_PRECONDITION`, ErrorInfo reason `EXPIRED_SYNC_TOKEN` |
+| `contacts_rate_limited` | People API | 429 `RESOURCE_EXHAUSTED` |
 
 Behaviour that needs no scenario: codes are single-use and expire after 10 minutes, refresh tokens come only with
 `access_type=offline` on first consent or `prompt=consent`, `include_granted_scopes=true` merges grants,
@@ -360,7 +363,17 @@ calendar_events:
     end_date_time: 2027-01-10T09:30:00Z
 ```
 
-`labels`, `calendars` and `drive_items` are accepted too, in emulate's format. emulate's own seed files work
+`labels`, `calendars` and `drive_items` are accepted too, in emulate's format. Contacts use their own short form:
+
+```yaml
+contacts:
+  - user_email: alice@gmail.com
+    given_name: Grace
+    family_name: Hopper
+    emails: [grace@navy.test]
+    phones: ["+1 555 0100"]
+    organization: US Navy
+``` emulate's own seed files work
 unchanged: a top-level `google:` key and `oauth_clients` instead of `clients` are both read.
 
 ### Coming from emulate
@@ -418,6 +431,7 @@ Google's paths, one port.
 | `POST /revoke` | Revokes the whole grant |
 | `/gmail/v1/users/me/...` | profile, messages, threads, labels, drafts, history, settings |
 | `/calendar/v3/...` | calendarList, events list (with `syncToken`), get, insert, patch, update, delete, freeBusy |
+| `/v1/people/me`, `/v1/people/me/connections`, `/v1/people:createContact`, `:batchGet`, `:searchContacts`, `/v1/people/{id}` (`:updateContact`, `:deleteContact`), `/v1/otherContacts` | Contacts (People API): `personFields` / `readMask` required; sync tokens; etag-checked updates; other contacts are the user's Gmail correspondents |
 | `/drive/v3/...`, `/upload/drive/v3/files` | files get, list, create, update, copy, delete, emptyTrash, export; media, multipart and resumable uploads; `fields`; about; changes; permissions |
 
 ## How faithful is it?
@@ -445,7 +459,10 @@ Not documented by Google, so written from what client libraries and developers r
 Google's docs show an older ID token example with `"email_verified": "true"` as a string. Current tokens use a
 boolean, and so does oauthbox.
 
-Not in v1: People API, push notifications (`watch`), Drive revisions, comments and shared drives.
+Not in v1: push notifications (`watch`), Drive revisions, comments and shared drives, People contact groups and photos uploads.
+
+The People API reference names the EXPIRED_SYNC_TOKEN reason but not the HTTP status; oauthbox answers 400
+FAILED_PRECONDITION. Its error texts are best effort.
 
 Drive follows the Drive v3 reference: default fields, the search terms, uploads, changes and the error guide's bodies.
 Two exceptions. `drive.file` scope limits are not enforced: an app sees every file, not only the ones it created.
