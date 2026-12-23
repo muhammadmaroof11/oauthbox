@@ -18,6 +18,7 @@ import { generateKeyPairSync, randomBytes, randomInt, type KeyObject } from "nod
 import { compactVerify, decodeJwt } from "jose";
 import { APPLIES, SCENARIOS, isScenario, type Phase, type RequestInfo, type ScenarioName } from "./scenarios.js";
 import { KeyRing, atHash, selfSignedCert } from "./keys.js";
+import { gsiClientScript } from "./gsi.js";
 import { clientsOf, subFor, usersOf, type MockConfig, type MockServiceAccount, type MockUser } from "./seed.js";
 
 type C = Context<AppEnv>;
@@ -143,7 +144,7 @@ export class GoogleMock {
     return this.dataMap<RefreshRecord>("google.oauth.refreshTokens");
   }
   private pendingCodes() {
-    return (this.store.getData("google.oauth.pendingCodes") as Map<string, PendingCode> | undefined) ?? new Map<string, PendingCode>();
+    return this.dataMap<PendingCode & Record<string, unknown>>("google.oauth.pendingCodes");
   }
 
   // ---------- plugin ----------
@@ -358,6 +359,7 @@ export class GoogleMock {
 
   private async idToken(o: {
     email: string; clientId: string; scopes: string[]; accessToken?: string; nonce?: string; scenario?: ScenarioName;
+    extra?: Record<string, unknown>;
   }) {
     const user = this.gs.users.findOneBy("email", o.email)!;
     const now = Math.floor(Date.now() / 1000);
@@ -378,6 +380,7 @@ export class GoogleMock {
         : {}),
       iat,
       exp: iat + 3600,
+      ...o.extra,
     };
     return this.keys.sign(claims, { badSignature: o.scenario === "id_token_bad_signature" });
   }
@@ -445,6 +448,12 @@ export class GoogleMock {
     this.on("GET", "/oauth2/v3/certs", (c) => c.json(this.keys.jwks()));
     this.on("GET", "/oauth2/v1/certs", (c) => c.json(this.keys.pems()));
 
+    this.on("GET", "/gsi/client", (c) => c.body(gsiClientScript(this.baseUrl), 200, { "Content-Type": "application/javascript; charset=utf-8" }));
+    this.on("GET", "/gsi/accounts", (c) =>
+      c.json({ accounts: this.gs.users.all().filter((u) => !this.serviceAccounts.has(u.email)).map((u) => ({ email: u.email, name: u.name, picture: u.picture })) }));
+    this.on("POST", "/gsi/credential", (c) => this.gsiCredential(c));
+    this.on("POST", "/gsi/token", (c) => this.gsiToken(c));
+    this.on("POST", "/gsi/code", (c) => this.gsiCode(c));
     this.on("GET", "/o/oauth2/v2/auth", (c) => this.authorize(c));
     this.on("GET", "/o/oauth2/auth", (c) => this.authorize(c));
     this.on("POST", "/o/oauth2/v2/auth/approve", async (c) => {
@@ -652,6 +661,92 @@ ${buttons}
 <p><small>Simulated Google sign-in. No real Google account is used.</small></p></main></body></html>`);
   }
 
+  /** The user a sign-in ends up as, after the consent-step scenarios that switch users or change the email. */
+  private consentUser<U extends { email: string; hd?: string | null; email_verified: boolean }>(s: ScenarioName | undefined, user: U): U {
+    const others = this.gs.users.all().filter((u) => !this.serviceAccounts.has(u.email)) as unknown as U[];
+    const swap =
+      s === "success_workspace_user" ? others.find((u) => u.hd)
+      : s === "unverified_email" ? others.find((u) => !u.email_verified)
+      : s === "link_different_email" ? others.find((u) => u.email !== user.email)
+      : undefined;
+    const result = swap ?? user;
+    if (s === "google_email_changed") {
+      const [local, domain] = result.email.split("@");
+      this.emailAlias.set(result.email, `${local}.new@${domain}`);
+    }
+    return result;
+  }
+
+  /** Records the grant for user and client; returns the scopes granted (after partial-consent scenarios). */
+  private grant(s: ScenarioName | undefined, email: string, clientId: string, requested: string[], includeGranted: boolean) {
+    const key = `${email}|${clientId}`;
+    let granted = requested;
+    if (s === "partial_scopes") granted = requested.filter((x) => BASIC_SCOPES.has(x));
+    if (s === "scope_unticked") {
+      const last = [...requested].reverse().find((x) => !BASIC_SCOPES.has(x));
+      granted = requested.filter((x) => x !== last);
+    }
+    const previous = this.grants.get(key);
+    if (previous && (includeGranted || s === "incremental_consent")) granted = [...new Set([...previous, ...granted])];
+    this.grants.set(key, new Set([...(previous ?? []), ...granted]));
+    return { granted, firstConsent: !previous };
+  }
+
+  // ---------- Google Identity Services: button, One Tap, token and code clients ----------
+
+  /** Shared start of the /gsi/* calls: the client, the user picked in the chooser, and the consent scenario. */
+  private async gsiStart(c: C) {
+    const b = (await c.req.raw.clone().json().catch(() => ({}))) as Record<string, string>;
+    const clientId = String(b.client_id ?? "");
+    const clients = this.gs.oauthClients.all();
+    if (clients.length && !clients.some((x) => x.client_id === clientId)) {
+      return c.json({ error: "invalid_client", error_description: "The given client ID is not found." }, 400);
+    }
+    const picked = this.findUser(b.email);
+    if (!picked) return c.json({ error: "invalid_request", error_description: `Unknown user '${b.email}'.` }, 400);
+    const s = this.resolve(c, this.info(c, "authorize"), { override: b.scenario, clientId, email: picked.email })?.name;
+    if (s === "consent_denied") return c.json({ error: "access_denied" }, 403);
+    if (s && AUTHORIZE_ERRORS[s]) return c.json({ error: s, error_description: AUTHORIZE_ERRORS[s]![1] }, AUTHORIZE_ERRORS[s]![0] as 400);
+    return { b, clientId, s, user: this.consentUser(s, picked) };
+  }
+
+  private async gsiCredential(c: C) {
+    const start = await this.gsiStart(c);
+    if (start instanceof Response) return start;
+    const { b, clientId, user } = start;
+    const s = this.resolve(c, this.info(c, "token"), { override: b.scenario, clientId, email: user.email })?.name;
+    const now = Math.floor(Date.now() / 1000);
+    const credential = await this.idToken({
+      email: user.email, clientId, scopes: ["openid", "email", "profile"], nonce: b.nonce || undefined, scenario: s,
+      extra: { nbf: now - 60, jti: randomBytes(20).toString("hex") },
+    });
+    return c.json({ credential, select_by: b.select_by === "user" ? "user" : "btn" });
+  }
+
+  private async gsiToken(c: C) {
+    const start = await this.gsiStart(c);
+    if (start instanceof Response) return start;
+    const { b, clientId, s, user } = start;
+    const { granted, firstConsent } = this.grant(s, user.email, clientId, String(b.scope ?? "").split(/\s+/).filter(Boolean), String(b.include_granted_scopes) !== "false");
+    const t = this.mintTokens(user.email, clientId, granted, { refresh: false });
+    return c.json({ access_token: t.at, token_type: "Bearer", expires_in: 3599, scope: granted.join(" "), authuser: "0", prompt: firstConsent ? "consent" : "none" });
+  }
+
+  /** Popup code flow: the code is exchanged at /token with redirect_uri=postmessage, as GIS documents. */
+  private async gsiCode(c: C) {
+    const start = await this.gsiStart(c);
+    if (start instanceof Response) return start;
+    const { b, clientId, s, user } = start;
+    const { granted, firstConsent } = this.grant(s, user.email, clientId, String(b.scope ?? "").split(/\s+/).filter(Boolean), true);
+    const code = randomBytes(20).toString("hex");
+    this.pendingCodes().set(code, {
+      email: user.email, scope: granted.join(" "), redirectUri: "postmessage", clientId,
+      nonce: null, codeChallenge: null, codeChallengeMethod: null, created_at: Date.now(),
+    });
+    this.codes.set(code, { email: user.email, clientId, accessType: "offline", keepRefresh: firstConsent });
+    return c.json({ code, scope: granted.join(" "), authuser: "0", prompt: firstConsent ? "consent" : "none" });
+  }
+
   private async approve(c: C, p: Record<string, string>, emailIn: string, requested?: string) {
     let user = this.findUser(emailIn);
     if (!user) return this.errorPage(c, 400, "invalid_request", `Unknown user '${emailIn}'.`);
@@ -670,30 +765,8 @@ ${buttons}
     };
     if (s && AUTHORIZE_ERRORS[s]) return this.errorPage(c, AUTHORIZE_ERRORS[s]![0], s, AUTHORIZE_ERRORS[s]![1]);
     if (s === "consent_denied") return fail("access_denied");
-    const others = this.gs.users.all();
-    const swap =
-      s === "success_workspace_user" ? others.find((u) => u.hd)
-      : s === "unverified_email" ? others.find((u) => !u.email_verified)
-      : s === "link_different_email" ? others.find((u) => u.email !== user!.email)
-      : undefined;
-    if (swap) user = swap;
-    if (s === "google_email_changed") {
-      const [local, domain] = user.email.split("@");
-      this.emailAlias.set(user.email, `${local}.new@${domain}`);
-    }
-
-    const key = `${user.email}|${clientId}`;
-    const requestedScopes = (p.scope ?? "").split(/\s+/).filter(Boolean);
-    let granted = requestedScopes;
-    if (s === "partial_scopes") granted = requestedScopes.filter((x) => BASIC_SCOPES.has(x));
-    if (s === "scope_unticked") {
-      const last = [...requestedScopes].reverse().find((x) => !BASIC_SCOPES.has(x));
-      granted = requestedScopes.filter((x) => x !== last);
-    }
-    const previous = this.grants.get(key);
-    if (previous && (p.include_granted_scopes === "true" || s === "incremental_consent")) granted = [...new Set([...previous, ...granted])];
-    const firstConsent = !previous;
-    this.grants.set(key, new Set([...(previous ?? []), ...granted]));
+    user = this.consentUser(s, user);
+    const { granted, firstConsent } = this.grant(s, user.email, clientId, (p.scope ?? "").split(/\s+/).filter(Boolean), p.include_granted_scopes === "true");
     const prompt = firstConsent || (p.prompt ?? "").includes("consent") ? "consent" : "none";
 
     if (implicit) {

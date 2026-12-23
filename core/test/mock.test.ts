@@ -488,3 +488,43 @@ describe("access_token query parameter", () => {
     expect((await fetch(`${sim.url}/gmail/v1/users/me/labels?access_token=nope`)).status).toBe(401);
   });
 });
+
+describe("Google Identity Services", () => {
+  const gsi = (path: string, body: Record<string, string>) =>
+    fetch(`${sim.url}/gsi/${path}`, { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" } });
+
+  it("serves a client script that knows the simulator's URL", async () => {
+    const res = await fetch(`${sim.url}/gsi/client`);
+    expect(res.headers.get("content-type")).toMatch(/javascript/);
+    expect(await res.text()).toContain(JSON.stringify(sim.url));
+  });
+
+  it("issues a button credential: a verifiable ID token with nonce, nbf and jti", async () => {
+    const r = (await (await gsi("credential", { client_id: CLIENT.client_id, email: "bob@acme.test", nonce: "n1", select_by: "btn" })).json()) as any;
+    expect(r.select_by).toBe("btn");
+    const { payload } = await jwtVerify(r.credential, createRemoteJWKSet(new URL(`${sim.url}/oauth2/v3/certs`)), { issuer: "https://accounts.google.com", audience: CLIENT.client_id });
+    expect(payload).toMatchObject({ email: "bob@acme.test", hd: "acme.test", nonce: "n1", azp: CLIENT.client_id, nbf: expect.any(Number), jti: expect.any(String) });
+    expect(payload.at_hash).toBeUndefined();
+  });
+
+  it("applies scenarios to the credential", async () => {
+    const expired = (await (await gsi("credential", { client_id: CLIENT.client_id, email: "alice", scenario: "id_token_expired" })).json()) as any;
+    expect(decodeJwt(expired.credential).exp!).toBeLessThan(Date.now() / 1000);
+    expect((await gsi("credential", { client_id: CLIENT.client_id, email: "alice", scenario: "consent_denied" })).status).toBe(403);
+    expect((await gsi("credential", { client_id: "unknown", email: "alice" })).status).toBe(400);
+  });
+
+  it("token client: an access token the APIs accept", async () => {
+    const r = (await (await gsi("token", { client_id: CLIENT.client_id, email: "alice", scope: GMAIL })).json()) as any;
+    expect(r).toMatchObject({ token_type: "Bearer", expires_in: 3599, scope: GMAIL });
+    expect((await api("/gmail/v1/users/me/profile", r.access_token)).status).toBe(200);
+  });
+
+  it("code client: a code exchanged with redirect_uri=postmessage, with a refresh token on first consent", async () => {
+    const { code } = (await (await gsi("code", { client_id: CLIENT.client_id, email: "alice", scope: `openid email ${CAL}` })).json()) as any;
+    const t = await post("/token", { grant_type: "authorization_code", code, redirect_uri: "postmessage", client_id: CLIENT.client_id, client_secret: CLIENT.client_secret });
+    const json = (await t.json()) as any;
+    expect(json.refresh_token).toMatch(/^1\/\//);
+    expect(decodeJwt(json.id_token).email).toBe("alice@gmail.com");
+  });
+});
