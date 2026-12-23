@@ -148,3 +148,18 @@ def test_service_account_with_google_auth(google):
     id_creds.refresh(GoogleRequest())
     claims = id_token.verify_token(id_creds.token, GoogleRequest(), "https://api.example.com", certs_url=f"{google.url}/oauth2/v1/certs")
     assert claims["email"] == info["client_email"]
+
+
+def test_intercept_reroutes_hard_coded_google_urls(google):
+    import httpx
+    import requests
+    import requests.adapters
+
+    real_send = requests.adapters.HTTPAdapter.send
+    tokens = google.sign_in(scopes=SCOPES)
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+    with google.intercept():
+        assert requests.get("https://openidconnect.googleapis.com/v1/userinfo", headers=headers).json()["email"] == "alice@gmail.com"
+        assert httpx.get("https://gmail.googleapis.com/gmail/v1/users/me/profile", headers=headers).json()["emailAddress"] == "alice@gmail.com"
+        assert requests.get("https://accounts.google.com/.well-known/openid-configuration").json()["issuer"] == "https://accounts.google.com"
+    assert requests.adapters.HTTPAdapter.send is real_send  # undone on exit

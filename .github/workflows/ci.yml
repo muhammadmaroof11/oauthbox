@@ -58,7 +58,7 @@ jobs:
         with:
           name: dist
           path: dist
-      - run: python -m pip install dist/*${{ matrix.wheel }}.whl pytest google-auth google-api-python-client
+      - run: python -m pip install dist/*${{ matrix.wheel }}.whl pytest google-auth google-api-python-client httpx
       - run: python -c "import oauthbox; assert oauthbox.BINARY.exists(), oauthbox.BINARY"
       - run: python -m pytest -q python/tests
 
@@ -73,7 +73,7 @@ jobs:
         with:
           name: dist
           path: dist
-      - run: pip install --root-user-action=ignore dist/*musllinux_1_2_x86_64.whl pytest google-auth google-api-python-client
+      - run: pip install --root-user-action=ignore dist/*musllinux_1_2_x86_64.whl pytest google-auth google-api-python-client httpx
       - run: python -m pytest -q python/tests
 
   # The pure wheel runs the JS bundle with Node, on the oldest supported Python.
@@ -92,5 +92,5 @@ jobs:
         with:
           name: dist
           path: dist
-      - run: python -m pip install dist/*-none-any.whl pytest google-auth google-api-python-client
+      - run: python -m pip install dist/*-none-any.whl pytest google-auth google-api-python-client httpx
       - run: python -m pytest -q python/tests

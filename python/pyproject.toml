@@ -15,7 +15,7 @@ classifiers = ["Framework :: Pytest", "Topic :: Software Development :: Testing"
 
 [project.optional-dependencies]
 google = ["google-auth>=2", "google-api-python-client>=2"]
-test = ["pytest>=7", "google-auth>=2", "google-api-python-client>=2"]
+test = ["pytest>=7", "google-auth>=2", "google-api-python-client>=2", "httpx"]
 
 [project.scripts]
 oauthbox = "oauthbox.__main__:main"

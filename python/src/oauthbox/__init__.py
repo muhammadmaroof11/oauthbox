@@ -169,6 +169,13 @@ class GoogleMock:
         return build(service, version, credentials=credentials, static_discovery=True,
                      client_options={"api_endpoint": self.api_endpoint(service, version)}, **kw)
 
+    def intercept(self):
+        """Context manager: requests for Google's hosts (googleapis.com, accounts.google.com) made with requests,
+        httpx or httplib2 go to the simulator. For code that hard-codes Google's URLs."""
+        from .intercept import intercept
+
+        return intercept(self.url)
+
     @contextlib.contextmanager
     def patch_googleapiclient(self) -> Iterator[None]:
         """Make every ``googleapiclient.discovery.build()`` call without ``client_options`` use the simulator."""
@@ -247,12 +254,13 @@ def _server_command() -> list:
 @contextlib.contextmanager
 def google_mock(seed: Union[str, os.PathLike, dict, None] = None, *, port: int = 0,
                 host: str = "127.0.0.1", patch_google_auth: bool = True,
-                patch_googleapiclient: bool = True,
+                patch_googleapiclient: bool = True, intercept: bool = False,
                 startup_timeout: float = 20.0) -> Iterator[GoogleMock]:
     """Start the simulator for the duration of the ``with`` block.
 
     ``seed`` is a path to google-mock.yaml / .json, or the config as a dict.
     While it runs, Google's client libraries in this process talk to the simulator (turn off with the patch_* flags).
+    ``intercept=True`` also reroutes every requests/httpx/httplib2 call to a Google host.
     """
     tmp = None
     if isinstance(seed, dict):
@@ -275,6 +283,8 @@ def google_mock(seed: Union[str, os.PathLike, dict, None] = None, *, port: int =
             # shortcut: the simulator is plain HTTP, and oauthlib (google-auth-oauthlib, requests-oauthlib) refuses
             # HTTP token URLs unless this is set; serve HTTPS instead if a client ignores the variable.
             patches.enter_context(_env("OAUTHLIB_INSECURE_TRANSPORT", "1"))
+            if intercept:
+                patches.enter_context(mock.intercept())
             yield mock
     finally:
         proc.terminate()

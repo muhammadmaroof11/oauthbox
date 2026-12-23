@@ -59,6 +59,11 @@ without changes:
 
 Turn these off with `google_mock(patch_google_auth=False, patch_googleapiclient=False)`.
 
+For code that hard-codes Google's URLs, `with google.intercept():` (or `google_mock(intercept=True)`, or
+`oauthbox_intercept = true` in pytest.ini) reroutes every requests, httpx and httplib2 call to `*.googleapis.com`
+or `accounts.google.com` to the simulator. This also suits clients that check that the discovery document's
+issuer matches the URL it came from, as Authlib does: keep Google's real discovery URL and intercept.
+
 | Method | What it does |
 |---|---|
 | `sign_in(user, scopes, scenario, ...)` | Full code flow; returns the token response (or `{"error": ...}`) |
