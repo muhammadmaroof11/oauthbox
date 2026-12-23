@@ -374,3 +374,39 @@ describe("endpoint versions", () => {
     for (const info of [viaGet, viaPost]) expect(info).toMatchObject({ issued_to: CLIENT.client_id, user_id: expect.any(String), verified_email: true });
   });
 });
+
+describe("implicit flow", () => {
+  const implicit = async (response_type: string, extra: Record<string, string> = {}) => {
+    const q = new URLSearchParams({ client_id: CLIENT.client_id, redirect_uri: CLIENT.redirect_uris[0]!, response_type, scope: `openid email ${GMAIL}`,
+      state: "s1", login_hint: "alice", scenario: "success", ...extra });
+    const res = await fetch(`${sim.url}/o/oauth2/v2/auth?${q}`, { redirect: "manual" });
+    const loc = res.headers.get("location");
+    return { res, back: loc ? new URL(loc) : undefined, frag: new URLSearchParams(loc ? new URL(loc).hash.slice(1) : "") };
+  };
+
+  it("returns an access token in the fragment that the APIs accept", async () => {
+    const { back, frag } = await implicit("token");
+    expect(back!.search).toBe("");
+    expect(frag.get("token_type")).toBe("Bearer");
+    expect(frag.get("expires_in")).toBe("3599");
+    expect(frag.get("state")).toBe("s1");
+    expect((await api("/gmail/v1/users/me/profile", frag.get("access_token")!)).status).toBe(200);
+  });
+
+  it("returns an ID token with the nonce for id_token and token id_token, and needs a nonce", async () => {
+    const both = await implicit("id_token token", { nonce: "n9" });
+    const claims = decodeJwt(both.frag.get("id_token")!);
+    expect(claims).toMatchObject({ nonce: "n9", aud: CLIENT.client_id });
+    expect(claims.at_hash).toBeDefined();
+    const idOnly = await implicit("id_token", { nonce: "n9" });
+    expect(idOnly.frag.get("access_token")).toBeNull();
+    expect(decodeJwt(idOnly.frag.get("id_token")!).at_hash).toBeUndefined();
+    expect((await implicit("id_token")).res.status).toBe(400);
+  });
+
+  it("puts errors in the fragment", async () => {
+    const { frag } = await implicit("token", { scenario: "consent_denied" });
+    expect(frag.get("error")).toBe("access_denied");
+    expect(frag.get("state")).toBe("s1");
+  });
+});

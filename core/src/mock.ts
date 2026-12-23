@@ -38,6 +38,9 @@ const CAL_WRITE = [g("calendar"), g("calendar.events")];
 // Scopes Google allows in the device flow (limited-input-device guide).
 const DEVICE_SCOPES = new Set(["openid", "email", "profile", g("userinfo.email"), g("userinfo.profile"), g("drive.appdata"), g("drive.file"), g("youtube"), g("youtube.readonly")]);
 const LEGACY_USERINFO = new Set(["/oauth2/v1/userinfo", "/oauth2/v2/userinfo", "/userinfo/v2/me"]);
+// Implicit-flow response types Google supports (OIDC guide); "id_token token" is the same as "token id_token".
+const IMPLICIT_TYPES = new Set(["token", "id_token", "id_token token"]);
+const responseTypeOf = (p: Record<string, string>) => (p.response_type ?? "code").split(/\s+/).filter(Boolean).sort().join(" ");
 const JWT_BEARER = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 const USERINFO = ["openid", "email", "profile", g("userinfo.email"), g("userinfo.profile")];
@@ -376,6 +379,18 @@ export class GoogleMock {
     return this.keys.sign(claims, { badSignature: o.scenario === "id_token_bad_signature" });
   }
 
+  /** Tokens for flows that do not go through emulate's code exchange (implicit, device, service accounts). */
+  private mintTokens(email: string, clientId: string, scopes: string[], o: { refresh: boolean; bound?: ScenarioName }) {
+    const user = this.gs.users.findOneBy("email", email)!;
+    const at = "ya29." + randomBytes(20).toString("base64url");
+    const rt = o.refresh ? "1//0" + randomBytes(24).toString("base64url") : undefined;
+    this.accessTokens().set(at, { email, scopes, expiresAt: Date.now() + 3600_000, refreshToken: rt });
+    this.tokenMap?.set(at, { login: email, id: user.id, scopes });
+    if (rt) this.refreshTokens().set(rt, { email, scope: scopes.join(" "), clientId });
+    this.tokens.set(at, { email, clientId, bound: o.bound, accessType: rt ? "offline" : "online" });
+    return { at, rt };
+  }
+
   /** emulate names tokens google_*; give them Google's ya29. / 1// shapes everywhere they are stored. */
   private renameTokens(at: string, rt?: string) {
     const ya29 = "ya29." + at.replace(/^google_/, "");
@@ -413,7 +428,7 @@ export class GoogleMock {
         userinfo_endpoint: `${this.baseUrl}/v1/userinfo`,
         revocation_endpoint: `${this.baseUrl}/revoke`,
         jwks_uri: `${this.baseUrl}/oauth2/v3/certs`,
-        response_types_supported: ["code"],
+        response_types_supported: this.config.oauth21 ? ["code"] : ["code", "token", "id_token", "token id_token"],
         subject_types_supported: ["public"],
         id_token_signing_alg_values_supported: ["RS256"],
         scopes_supported: ["openid", "email", "profile"],
@@ -560,9 +575,11 @@ export class GoogleMock {
         return this.errorPage(c, 400, "redirect_uri_mismatch", AUTHORIZE_ERRORS.redirect_uri_mismatch![1]);
       }
     }
-    if ((p.response_type ?? "code") !== "code") {
-      return this.errorPage(c, 400, "unsupported_response_type", `Only response_type=code is simulated, got '${p.response_type}'.`);
+    const responseType = responseTypeOf(p);
+    if (responseType !== "code" && !IMPLICIT_TYPES.has(responseType)) {
+      return this.errorPage(c, 400, "unsupported_response_type", `Unsupported response_type '${p.response_type}'.`);
     }
+    if (responseType.includes("id_token") && !p.nonce) return this.errorPage(c, 400, "invalid_request", "Missing required parameter: nonce");
     const hinted = this.findUser(p.login_hint);
     if (p.prompt === "none") {
       const back = new URL(p.redirect_uri);
@@ -613,9 +630,12 @@ ${buttons}
     const s = this.resolve(c, info, { override: requested, clientId, email: user.email })?.name;
     const bound = isScenario(requested) && !APPLIES[requested](info) ? requested : undefined;
     const back = new URL(p.redirect_uri ?? "");
+    const implicit = responseTypeOf(p) !== "code";
     const fail = (error: string) => {
-      back.searchParams.set("error", error);
-      if (p.state) back.searchParams.set("state", p.state);
+      // The implicit flow answers in the URL fragment, the code flow in the query.
+      const q = new URLSearchParams({ error, ...(p.state ? { state: p.state } : {}) });
+      if (implicit) back.hash = q.toString();
+      else q.forEach((v, k) => back.searchParams.set(k, v));
       return c.redirect(back.toString(), 302);
     };
     if (s && AUTHORIZE_ERRORS[s]) return this.errorPage(c, AUTHORIZE_ERRORS[s]![0], s, AUTHORIZE_ERRORS[s]![1]);
@@ -644,6 +664,28 @@ ${buttons}
     if (previous && (p.include_granted_scopes === "true" || s === "incremental_consent")) granted = [...new Set([...previous, ...granted])];
     const firstConsent = !previous;
     this.grants.set(key, new Set([...(previous ?? []), ...granted]));
+    const prompt = firstConsent || (p.prompt ?? "").includes("consent") ? "consent" : "none";
+
+    if (implicit) {
+      const types = new Set(responseTypeOf(p).split(" "));
+      const frag = new URLSearchParams();
+      let accessToken: string | undefined;
+      if (types.has("token")) {
+        accessToken = this.mintTokens(user.email, clientId, granted, { refresh: false, bound }).at;
+        frag.set("access_token", accessToken);
+        frag.set("token_type", "Bearer");
+        frag.set("expires_in", "3599");
+      }
+      if (types.has("id_token")) {
+        frag.set("id_token", await this.idToken({ email: user.email, clientId, scopes: granted, accessToken, nonce: p.nonce, scenario: bound }));
+      }
+      if (p.state) frag.set("state", p.state);
+      frag.set("scope", granted.join(" "));
+      frag.set("authuser", "0");
+      frag.set("prompt", prompt);
+      back.hash = frag.toString();
+      return c.redirect(back.toString(), 302);
+    }
 
     const form = new URLSearchParams({
       email: user.email,
@@ -678,7 +720,7 @@ ${buttons}
     });
     url.searchParams.set("scope", granted.join(" "));
     url.searchParams.set("authuser", "0");
-    url.searchParams.set("prompt", firstConsent || (p.prompt ?? "").includes("consent") ? "consent" : "none");
+    url.searchParams.set("prompt", prompt);
     url.searchParams.set("iss", this.issuer);
     return c.redirect(url.toString(), 302);
   }
