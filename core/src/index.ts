@@ -68,6 +68,11 @@ export interface RunningMock {
    * for libraries that hard-code Google's URLs. Returns a function that undoes it.
    */
   intercept(): () => void;
+  /**
+   * For Playwright: serve the page's requests for accounts.google.com and *.googleapis.com from the simulator,
+   * e.g. the "Sign in with Google" script https://accounts.google.com/gsi/client. Pass a Page or BrowserContext.
+   */
+  routeGoogle(target: { route(url: RegExp, handler: (route: any) => unknown): Promise<unknown> }): Promise<void>;
   /** Creates a service account; returns its JSON key file (token_uri points at the simulator). */
   addServiceAccount(sa: { client_email: string; project_id?: string; domain_wide_delegation?: boolean }): Promise<Record<string, string>>;
   /** The JSON key file of a seeded service account. */
@@ -137,6 +142,15 @@ export async function startGoogleMock(opts: StartOptions = {}): Promise<RunningM
     reset: () => control("POST", "/reset").then(() => undefined),
     requests: () => control("GET", "/requests").then((r) => r.requests),
     intercept: () => interceptGoogle(baseUrl),
+    routeGoogle: async (target) => {
+      // route.continue() cannot switch https to http, so fetch from the simulator and fulfill.
+      await target.route(/^https:\/\/([a-z0-9-]+\.)*(googleapis\.com|accounts\.google\.com)\//, async (route) => {
+        const req = route.request();
+        const u = new URL(req.url());
+        const res = await fetch(`${baseUrl}${u.pathname}${u.search}`, { method: req.method(), headers: req.headers(), body: req.postDataBuffer() ?? undefined });
+        await route.fulfill({ status: res.status, headers: Object.fromEntries(res.headers), body: Buffer.from(await res.arrayBuffer()) });
+      });
+    },
     addServiceAccount: (sa) => control("POST", "/service-accounts", sa),
     serviceAccountKey: (email) => control("GET", `/service-accounts/${encodeURIComponent(email)}/key`),
     approveDevice: (userCode, o = {}) =>

@@ -106,3 +106,20 @@ describe("service accounts with google-auth-library", () => {
     }
   });
 });
+
+describe("routeGoogle", () => {
+  it("fulfils Playwright routes for Google hosts from the simulator", async () => {
+    let pattern: RegExp | undefined, handler: ((route: any) => Promise<void>) | undefined;
+    await google.routeGoogle({ route: async (p, h) => { pattern = p; handler = h; } });
+    expect(pattern!.test("https://accounts.google.com/gsi/client")).toBe(true);
+    expect(pattern!.test("https://gmail.googleapis.com/gmail/v1/users/me/profile")).toBe(true);
+    expect(pattern!.test("https://example.com/")).toBe(false);
+    let fulfilled: any;
+    await handler!({
+      request: () => ({ url: () => "https://accounts.google.com/gsi/client", method: () => "GET", headers: () => ({}), postDataBuffer: () => null }),
+      fulfill: async (r: any) => { fulfilled = r; },
+    });
+    expect(fulfilled.status).toBe(200);
+    expect(fulfilled.body.toString()).toContain("google.accounts");
+  });
+});
