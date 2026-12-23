@@ -704,3 +704,110 @@ describe("People API (Contacts)", () => {
     expect(other.otherContacts).toContainEqual(expect.objectContaining({ emailAddresses: [expect.objectContaining({ value: "linus@kernel.test" })], names: [expect.objectContaining({ displayName: "Linus" })] }));
   });
 });
+
+describe("strict Gmail input", () => {
+  const MODIFY = "https://www.googleapis.com/auth/gmail.modify";
+  const j = (t: string, path: string, init: RequestInit = {}) => api(path, t, init).then(async (r) => ({ status: r.status, body: (await r.json().catch(() => null)) as any }));
+
+  it("rejects page sizes over 500, unknown formats, and q with only the metadata scope", async () => {
+    const t = (await login({ scope: `openid ${MODIFY}` })).access_token;
+    expect((await j(t, "/gmail/v1/users/me/messages?maxResults=501")).status).toBe(400);
+    expect((await j(t, "/gmail/v1/users/me/messages?maxResults=500")).status).toBe(200);
+    expect((await j(t, "/gmail/v1/users/me/messages/x?format=pretty")).status).toBe(400);
+    const meta = (await login({ scope: "openid https://www.googleapis.com/auth/gmail.metadata" })).access_token;
+    expect((await j(meta, "/gmail/v1/users/me/messages?q=from:bob")).status).toBe(403);
+  });
+
+  it("checks label ids on modify, batch limits, and label names", async () => {
+    const t = (await login({ scope: `openid ${MODIFY}` })).access_token;
+    const msg = (await j(t, "/gmail/v1/users/me/messages", { method: "POST", body: JSON.stringify({ to: "alice@gmail.com", from: "x@y.test", subject: "s", body_text: "b" }) })).body;
+    const bad = await j(t, `/gmail/v1/users/me/messages/${msg.id}/modify`, { method: "POST", body: JSON.stringify({ addLabelIds: ["Label_nope"] }) });
+    expect([bad.status, bad.body.error.message]).toEqual([400, "Invalid label: Label_nope"]);
+    expect((await j(t, `/gmail/v1/users/me/messages/${msg.id}/modify`, { method: "POST", body: JSON.stringify({ addLabelIds: ["STARRED"] }) })).status).toBe(200);
+    expect((await j(t, "/gmail/v1/users/me/messages/batchModify", { method: "POST", body: JSON.stringify({ ids: [] }) })).body.error.errors[0].reason).toBe("required");
+    expect((await j(t, "/gmail/v1/users/me/messages/batchDelete", { method: "POST", body: JSON.stringify({ ids: Array.from({ length: 1001 }, (_, i) => `m${i}`) }) })).status).toBe(400);
+    expect((await j(t, "/gmail/v1/users/me/labels", { method: "POST", body: JSON.stringify({ name: "Work" }) })).status).toBe(200);
+    expect((await j(t, "/gmail/v1/users/me/labels", { method: "POST", body: JSON.stringify({ name: "work" }) })).status).toBe(409);
+    expect((await j(t, "/gmail/v1/users/me/labels", { method: "POST", body: JSON.stringify({ name: "Inbox" }) })).status).toBe(409);
+    expect((await j(t, "/gmail/v1/users/me/labels", { method: "POST", body: JSON.stringify({ name: "X", labelListVisibility: "visible" }) })).status).toBe(400);
+    expect((await j(t, "/gmail/v1/users/me/labels/INBOX", { method: "DELETE" })).status).toBe(400);
+  });
+
+  it("history needs a startHistoryId, and an unknown one is 404", async () => {
+    const t = (await login({ scope: `openid ${MODIFY}` })).access_token;
+    expect((await j(t, "/gmail/v1/users/me/history")).body.error.errors[0]).toMatchObject({ reason: "required", location: "startHistoryId" });
+    expect((await j(t, "/gmail/v1/users/me/history?startHistoryId=99999999999999999999")).status).toBe(404);
+    const { historyId } = (await j(t, "/gmail/v1/users/me/profile")).body;
+    expect((await j(t, `/gmail/v1/users/me/history?startHistoryId=${historyId}`)).status).toBe(200);
+  });
+
+  it("send needs a recipient", async () => {
+    const t = (await login({ scope: `openid ${MODIFY}` })).access_token;
+    const noTo = Buffer.from("Subject: hi\r\n\r\nbody").toString("base64url");
+    const res = await j(t, "/gmail/v1/users/me/messages/send", { method: "POST", body: JSON.stringify({ raw: noTo }) });
+    expect([res.status, res.body.error.message]).toEqual([400, "Recipient address required"]);
+    const ok = Buffer.from("To: bob@acme.test\r\nSubject: hi\r\n\r\nbody").toString("base64url");
+    expect((await j(t, "/gmail/v1/users/me/messages/send", { method: "POST", body: JSON.stringify({ raw: ok }) })).status).toBe(200);
+  });
+});
+
+describe("strict Calendar input", () => {
+  const j = (t: string, path: string, init: RequestInit = {}) => api(path, t, init).then(async (r) => ({ status: r.status, body: (await r.json().catch(() => null)) as any, headers: r.headers }));
+  const ev = (o: Record<string, unknown> = {}) => JSON.stringify({ summary: "x", start: { dateTime: "2030-01-01T10:00:00Z" }, end: { dateTime: "2030-01-01T11:00:00Z" }, ...o });
+
+  it("events.list: maxResults, orderBy rules, RFC 3339 times, empty ranges, syncToken combinations", async () => {
+    const t = (await login({ scope: `openid ${CAL}` })).access_token;
+    const L = "/calendar/v3/calendars/primary/events";
+    expect((await j(t, `${L}?maxResults=2501`)).status).toBe(400);
+    expect((await j(t, `${L}?orderBy=startTime`)).body.error.message).toBe("The requested ordering is not available for the particular query.");
+    expect((await j(t, `${L}?orderBy=startTime&singleEvents=true`)).status).toBe(200);
+    expect((await j(t, `${L}?timeMin=2030-01-01T10:00:00`)).status).toBe(400); // no offset
+    const empty = await j(t, `${L}?timeMin=2030-01-02T00:00:00Z&timeMax=2030-01-01T00:00:00Z`);
+    expect(empty.body.error.errors[0]).toMatchObject({ reason: "timeRangeEmpty", message: "The specified time range is empty.", location: "timeMax" });
+    const { nextSyncToken } = (await j(t, L)).body;
+    expect((await j(t, `${L}?syncToken=${nextSyncToken}&q=x`)).status).toBe(400);
+    expect((await j(t, `${L}?updatedMin=2020-01-01T00:00:00Z`)).status).toBe(410);
+  });
+
+  it("events.insert: times, time zones, enums, ids (format, uniqueness, kept), reminders", async () => {
+    const t = (await login({ scope: `openid ${CAL}` })).access_token;
+    const I = (body: string, q = "") => j(t, `/calendar/v3/calendars/primary/events${q}`, { method: "POST", body });
+    expect((await I(JSON.stringify({ summary: "no times" }))).status).toBe(400);
+    expect((await I(ev({ end: { dateTime: "2030-01-01T09:00:00Z" } }))).body.error.errors[0].reason).toBe("timeRangeEmpty");
+    expect((await I(ev({ start: { dateTime: "2030-01-01T10:00:00" }, end: { dateTime: "2030-01-01T11:00:00" } }))).status).toBe(400); // no offset, no timeZone
+    expect((await I(ev({ start: { dateTime: "2030-01-01T10:00:00", timeZone: "Europe/Paris" }, end: { dateTime: "2030-01-01T11:00:00", timeZone: "Europe/Paris" } }))).status).toBe(200);
+    expect((await I(ev({ start: { dateTime: "2030-01-01T10:00:00", timeZone: "Mars/Olympus" }, end: { dateTime: "2030-01-01T11:00:00Z" } }))).status).toBe(400);
+    expect((await I(ev({ status: "maybe" }))).status).toBe(400);
+    expect((await I(ev(), "?sendUpdates=everyone")).status).toBe(400);
+    expect((await I(ev({ id: "UPPER_case" }))).body.error.message).toBe("Invalid resource id value.");
+    const kept = (await I(ev({ id: "standup0001" }))).body;
+    expect(kept.id).toBe("standup0001");
+    expect((await j(t, "/calendar/v3/calendars/primary/events/standup0001")).status).toBe(200);
+    expect((await I(ev({ id: "standup0001" }))).body.error).toMatchObject({ code: 409, message: "The requested identifier already exists." });
+    expect((await I(ev({ reminders: { useDefault: false, overrides: Array(6).fill({ method: "popup", minutes: 10 }) } }))).status).toBe(400);
+  });
+
+  it("updates: If-Match etags (412), empty ranges on patch, deleted events (410), and the 404 wording", async () => {
+    const t = (await login({ scope: `openid ${CAL}` })).access_token;
+    const e = (await j(t, "/calendar/v3/calendars/primary/events", { method: "POST", body: ev() })).body;
+    const one = `/calendar/v3/calendars/primary/events/${e.id}`;
+    expect((await j(t, one, { method: "PATCH", body: JSON.stringify({ summary: "y" }), headers: { "if-match": '"1"' } })).status).toBe(412);
+    expect((await j(t, one, { method: "PATCH", body: JSON.stringify({ summary: "y" }), headers: { "if-match": e.etag } })).status).toBe(200);
+    expect((await j(t, one, { method: "PATCH", body: JSON.stringify({ end: { dateTime: "2030-01-01T09:00:00Z" } }) })).body.error.errors[0].reason).toBe("timeRangeEmpty");
+    expect((await api(one, t, { method: "DELETE" })).status).toBe(204);
+    const again = await j(t, one, { method: "DELETE" });
+    expect([again.status, again.body.error.message]).toEqual([410, "Resource has been deleted"]);
+    const never = await j(t, "/calendar/v3/calendars/primary/events/neverexisted", { method: "DELETE" });
+    expect([never.status, never.body.error.message]).toEqual([404, "Not Found"]);
+  });
+
+  it("freeBusy: required times, limits, and unknown calendars as error entries", async () => {
+    const t = (await login({ scope: `openid ${CAL}` })).access_token;
+    const F = (b: object) => j(t, "/calendar/v3/freeBusy", { method: "POST", body: JSON.stringify(b) });
+    expect((await F({ items: [{ id: "primary" }] })).status).toBe(400);
+    expect((await F({ timeMin: "2030-01-01T00:00:00Z", timeMax: "2030-01-02T00:00:00Z", calendarExpansionMax: 51 })).status).toBe(400);
+    const res = await F({ timeMin: "2030-01-01T00:00:00Z", timeMax: "2030-01-02T00:00:00Z", items: [{ id: "primary" }, { id: "nobody@nowhere.test" }] });
+    expect(res.body.calendars["nobody@nowhere.test"]).toEqual({ errors: [{ domain: "global", reason: "notFound" }], busy: [] });
+    expect(res.body.calendars.primary.busy).toBeDefined();
+  });
+});

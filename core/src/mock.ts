@@ -21,6 +21,7 @@ import { KeyRing, atHash, selfSignedCert } from "./keys.js";
 import { gsiClientScript } from "./gsi.js";
 import { driveRoutes } from "./drive.js";
 import { peopleRoutes } from "./people.js";
+import { strictRoutes } from "./strict.js";
 import { clientsOf, subFor, usersOf, type MockConfig, type MockServiceAccount, type MockUser } from "./seed.js";
 
 type C = Context<AppEnv>;
@@ -534,6 +535,15 @@ export class GoogleMock {
       });
     });
 
+    strictRoutes({
+      on: (m, p, h) => this.on(m, p, h),
+      gs: () => this.gs,
+      googleError,
+      scopes: (c) => this.accessTokens().get(this.bearer(c) ?? "")?.scopes ?? [],
+      email: (c) => this.accessTokens().get(this.bearer(c) ?? "")?.email ?? "",
+      deletedEvent: (email, cal, id) => this.calChanges.some((x) => x.email === email && x.cal === cal && x.id === id),
+      eventEtag: (updated) => `"${Date.parse(updated)}000"`,
+    });
     this.calendarRoutes();
     this.drive = driveRoutes({
       on: (m, p, h) => this.on(m, p, h), authed: (c, s) => this.authed(c, s), gs: () => this.gs, baseUrl: this.baseUrl, googleError,
@@ -1356,8 +1366,30 @@ ${users.map((u) => `<button name="email" value="${escapeHtml(u.email)}">Continue
       const ev = (await res.json()) as Record<string, unknown>;
       const email = this.accessTokens().get(this.bearer(c) ?? "")?.email ?? "";
       const cal = this.calendarFor(email, c.req.param("calendarId"));
+      // emulate ignores a client-chosen id; Google keeps it (checked for format and uniqueness in strict.ts).
+      const wanted = ((await c.req.raw.clone().json().catch(() => ({}))) as { id?: string }).id;
+      if (wanted && cal) {
+        const rec = this.gs.calendarEvents.findBy("user_email", email).find((e) => e.google_id === ev.id);
+        if (rec) {
+          const renamed = this.gs.calendarEvents.update(rec.id, { google_id: wanted, html_link: String(rec.html_link ?? "").replace(String(ev.id), wanted) })!;
+          this.recordChange(email, cal.google_id, wanted);
+          return c.json(this.formatEvent(renamed));
+        }
+      }
       if (cal) this.recordChange(email, cal.google_id, String(ev.id));
       return c.json(this.enrichEvent(ev, email));
+    });
+
+    // freebusy.query: calendars the user cannot see come back with an error entry, not as an HTTP error (reference).
+    this.on("POST", "/calendar/v3/freeBusy", async (c) => {
+      const res = await this.internal(c);
+      if (res.status !== 200) return res;
+      const json = (await res.json()) as { calendars: Record<string, unknown> };
+      const b = (await c.req.raw.clone().json().catch(() => ({}))) as { items?: { id?: string }[] };
+      for (const { id } of b.items ?? []) {
+        if (id && !(id in json.calendars)) json.calendars[id] = { errors: [{ domain: "global", reason: "notFound" }], busy: [] };
+      }
+      return c.json(json);
     });
 
     this.on("DELETE", one, async (c) => {
@@ -1365,7 +1397,7 @@ ${users.map((u) => `<button name="email" value="${escapeHtml(u.email)}">Continue
       const email = this.accessTokens().get(this.bearer(c) ?? "")?.email ?? "";
       const cal = this.calendarFor(email, c.req.param("calendarId"));
       if (res.status === 204 && cal) this.recordChange(email, cal.google_id, c.req.param("eventId"));
-      return res;
+      return res.status === 404 ? googleError(c, 404, "Not Found", "notFound") : res; // the errors guide's 404 wording
     });
 
     this.on("GET", one, (c) => {
