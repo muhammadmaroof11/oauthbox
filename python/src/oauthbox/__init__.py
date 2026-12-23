@@ -84,6 +84,10 @@ class GoogleMock:
     def users(self) -> list:
         return self._control("GET", "/users")["users"]
 
+    def approve_device(self, user_code: str, user: str = "alice", deny: bool = False) -> None:
+        """Device flow, the user's side: approve (or deny) the device showing ``user_code``."""
+        self._control("POST", "/device", {"user_code": user_code, "user": user, "deny": deny})
+
     def rotate_keys(self) -> dict:
         return self._control("POST", "/keys/rotate")
 

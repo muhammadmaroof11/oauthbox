@@ -115,3 +115,16 @@ def test_saved_user_credentials_refresh_against_the_simulator(google, tmp_path):
     creds = Credentials.from_authorized_user_file(str(path))  # google-auth forces Google's token URL here
     creds.refresh(GoogleRequest())
     assert creds.token.startswith("ya29.")
+
+
+def test_device_flow_with_requests(google):
+    import requests
+
+    code = requests.post(f"{google.url}/device/code", data={"client_id": "tv", "scope": "openid email"}).json()
+    assert code["verification_url"].endswith("/device") and code["interval"] == 5
+    google.approve_device(code["user_code"], user="bob")
+    tokens = requests.post(f"{google.url}/token", data={
+        "grant_type": "urn:ietf:params:oauth:grant-type:device_code", "device_code": code["device_code"],
+        "client_id": "tv", "client_secret": "x"}).json()
+    claims = id_token.verify_oauth2_token(tokens["id_token"], GoogleRequest(), "tv")
+    assert claims["email"] == "bob@acme.test" and tokens["refresh_token"].startswith("1//")

@@ -435,7 +435,8 @@ export class GoogleMock {
         token_endpoint_auth_methods_supported: ["client_secret_post", "client_secret_basic"],
         claims_supported: ["aud", "email", "email_verified", "exp", "family_name", "given_name", "iat", "iss", "name", "picture", "sub"],
         code_challenge_methods_supported: ["plain", "S256"],
-        grant_types_supported: ["authorization_code", "refresh_token"],
+        device_authorization_endpoint: `${this.baseUrl}/device/code`,
+        grant_types_supported: ["authorization_code", "refresh_token", DEVICE_GRANT, JWT_BEARER],
       }),
     );
     this.on("GET", "/oauth2/v3/certs", (c) => c.json(this.keys.jwks()));
@@ -453,6 +454,13 @@ export class GoogleMock {
     // Every token URL Google has published: oauth2.googleapis.com/token, accounts.google.com/o/oauth2/token,
     // www.googleapis.com/oauth2/v3/token and /oauth2/v4/token, and emulate's /oauth2/token.
     for (const p of ["/token", "/o/oauth2/token", "/oauth2/v3/token", "/oauth2/v4/token", "/oauth2/token"]) this.on("POST", p, (c) => this.token(c));
+    for (const p of ["/device/code", "/o/oauth2/device/code"]) this.on("POST", p, (c) => this.deviceCode(c));
+    this.on("GET", "/device", (c) => this.devicePage(c));
+    this.on("POST", "/device", async (c) => {
+      const f = await readParams(c.req.raw);
+      const err = this.approveDevice(f.user_code ?? "", f.email ?? "", f.action === "deny");
+      return this.devicePage(c, err ?? (f.action === "deny" ? "Access denied. You can close this page." : "You're all set. Return to your device."));
+    });
     for (const p of ["/revoke", "/oauth2/revoke", "/o/oauth2/revoke"]) this.on("POST", p, (c) => this.revoke(c));
     for (const p of ["/oauth2/v1/tokeninfo", "/oauth2/v2/tokeninfo"]) {
       this.on("GET", p, (c) => this.tokeninfoV1(c));
@@ -735,6 +743,7 @@ ${buttons}
       body.client_id ??= id!;
       body.client_secret ??= secret ?? "";
     }
+    if (body.grant_type === DEVICE_GRANT) return this.deviceToken(c, body);
     const refresh = body.grant_type === "refresh_token";
     const meta = refresh ? undefined : this.codes.get(body.code ?? "");
     const rtRec = refresh ? this.refreshTokens().get(body.refresh_token ?? "") : undefined;
@@ -804,6 +813,103 @@ ${buttons}
       out.id_token = await this.idToken({ email: userEmail, clientId, scopes, accessToken: names.at, nonce: refresh ? undefined : meta?.nonce, scenario: s });
     }
     return c.json(out, 200, { "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate", Pragma: "no-cache" });
+  }
+
+  // ---------- device flow (limited-input-device guide) ----------
+
+  /** 401 invalid_client when clients are seeded and this one is unknown, or (when checked) its secret is wrong. */
+  private clientError(c: C, clientId: string, secret?: string) {
+    const clients = this.gs.oauthClients.all();
+    if (!clients.length) return undefined;
+    const client = clients.find((x) => x.client_id === clientId);
+    if (!client) return oauthError(c, 401, "invalid_client", "The OAuth client was not found.");
+    if (secret !== undefined && secret !== client.client_secret) return oauthError(c, 401, "invalid_client", "Unauthorized");
+    return undefined;
+  }
+
+  private async deviceCode(c: C) {
+    const b = await readParams(c.req.raw);
+    const bad = this.clientError(c, b.client_id ?? "");
+    if (bad) return bad;
+    const scopes = (b.scope ?? "").split(/\s+/).filter(Boolean);
+    if (!scopes.length) return oauthError(c, 400, "invalid_request", "Missing required parameter: scope");
+    if (scopes.some((x) => !DEVICE_SCOPES.has(x))) return oauthError(c, 400, "invalid_scope", "Invalid OAuth scope or ID token audience provided.");
+    const letters = () => Array.from({ length: 4 }, () => "BCDFGHJKLMNPQRSTVWXZ"[randomInt(20)]).join("");
+    const userCode = `${letters()}-${letters()}`;
+    const deviceCode = "AH-1" + randomBytes(32).toString("base64url");
+    this.devices.set(deviceCode, { clientId: b.client_id ?? "", scopes, userCode, createdAt: Date.now(), status: "pending" });
+    return c.json({
+      device_code: deviceCode,
+      user_code: userCode,
+      verification_url: `${this.baseUrl}/device`, // Google's field name is verification_url, not RFC 8628's verification_uri
+      expires_in: 1800,
+      interval: this.config.device_poll_interval ?? 5,
+    });
+  }
+
+  /** The user's side: approve or deny the device showing `userCode`. Returns an error message, or undefined. */
+  approveDevice(userCode: string, email: string, deny = false) {
+    const d = [...this.devices.values()].find((x) => x.userCode === userCode.trim().toUpperCase() && x.status === "pending");
+    if (!d) return "That code didn't work. Check the code and try again.";
+    if (deny) {
+      d.status = "denied";
+      return undefined;
+    }
+    const user = this.findUser(email);
+    if (!user) return `Unknown user '${email}'.`;
+    d.status = "approved";
+    d.email = user.email;
+    return undefined;
+  }
+
+  private devicePage(c: C, message?: string) {
+    const code = escapeHtml(c.req.query("user_code") ?? "");
+    const users = this.gs.users.all().filter((u) => !this.serviceAccounts.has(u.email));
+    return c.html(`<!doctype html><html><head><meta charset="utf-8"><title>Connect a device - Google Accounts (simulated)</title>
+<style>body{font-family:system-ui,sans-serif;background:#f0f4f9;margin:0}main{max-width:480px;margin:48px auto;background:#fff;border-radius:16px;padding:32px}
+input{font:inherit;font-size:20px;letter-spacing:2px;padding:8px;width:100%;box-sizing:border-box;text-transform:uppercase}button{display:block;width:100%;margin:8px 0;padding:10px;border:1px solid #dadce0;border-radius:8px;background:#fff;font:inherit;cursor:pointer;text-align:left}</style></head>
+<body><main><h1>Connect a device</h1>${message ? `<p role="status">${escapeHtml(message)}</p>` : ""}
+<form method="post" action="/device"><label for="user_code">Enter the code displayed on your device</label>
+<input id="user_code" name="user_code" value="${code}" autocomplete="off">
+${users.map((u) => `<button name="email" value="${escapeHtml(u.email)}">Continue as ${escapeHtml(u.name)} (${escapeHtml(u.email)})</button>`).join("")}
+<button name="action" value="deny">Deny</button></form></main></body></html>`);
+  }
+
+  private deviceToken(c: C, b: Record<string, string>) {
+    const bad = this.clientError(c, b.client_id ?? "", b.client_secret ?? "");
+    if (bad) return bad;
+    const d = this.devices.get(b.device_code ?? "");
+    if (!d || d.clientId !== (b.client_id ?? "")) {
+      return oauthError(c, 400, "invalid_grant", "The code parameter value is invalid, has already been claimed or cannot be parsed.");
+    }
+    const now = Date.now();
+    if (now - d.createdAt > 1800_000) {
+      this.devices.delete(b.device_code!);
+      return oauthError(c, 400, "expired_token", "Expired device code"); // shortcut: Google does not document this body; from RFC 8628
+    }
+    const tooSoon = d.lastPoll !== undefined && now - d.lastPoll < (this.config.device_poll_interval ?? 5) * 1000;
+    d.lastPoll = now;
+    if (d.status === "denied") {
+      this.devices.delete(b.device_code!);
+      return oauthError(c, 403, "access_denied", "Forbidden");
+    }
+    if (tooSoon) return oauthError(c, 403, "slow_down", "Forbidden");
+    if (d.status === "pending") return oauthError(c, 428, "authorization_pending", "Precondition Required");
+    this.devices.delete(b.device_code!);
+    return this.tokenResponse(d.email!, d.clientId, d.scopes, { refresh: true });
+  }
+
+  /** A token response for minted tokens: device flow always gets a refresh token. */
+  private async tokenResponse(email: string, clientId: string, scopes: string[], o: { refresh: boolean }) {
+    const t = this.mintTokens(email, clientId, scopes, o);
+    return new Response(JSON.stringify({
+      access_token: t.at,
+      expires_in: 3599,
+      ...(t.rt ? { refresh_token: t.rt } : {}),
+      scope: scopes.join(" "),
+      token_type: "Bearer",
+      ...(scopes.includes("openid") ? { id_token: await this.idToken({ email, clientId, scopes, accessToken: t.at }) } : {}),
+    }), { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate" } });
   }
 
   private async revoke(c: C) {
@@ -1130,6 +1236,10 @@ ${buttons}
       if (!users.every((u) => typeof u?.email === "string")) return c.json({ error: "Each user needs an email." }, 400);
       this.addUsers(users);
       return c.json({ users: users.map((u) => ({ email: u.email, sub: this.gs.users.findOneBy("email", u.email)?.uid })) });
+    }
+    if (path === "/device" && m === "POST") {
+      const err = this.approveDevice(String(body.user_code ?? ""), String(body.user ?? "alice"), body.deny === true);
+      return err ? c.json({ error: err }, 400) : c.json({ ok: true });
     }
     if (path === "/time" && m === "POST") {
       const seconds = Number(body.advance_seconds);

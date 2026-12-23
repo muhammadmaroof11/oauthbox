@@ -410,3 +410,50 @@ describe("implicit flow", () => {
     expect(frag.get("state")).toBe("s1");
   });
 });
+
+describe("device flow", () => {
+  const devicePost = (base: string, path: string, body: Record<string, string>) => fetch(base + path, { method: "POST", body: new URLSearchParams(body) });
+
+  it("issues a code, waits for approval, then returns tokens with a refresh token", async () => {
+    const dev = await startGoogleMock({ seed: { device_poll_interval: 0 } });
+    try {
+      const code = (await (await devicePost(dev.url, "/device/code", { client_id: "tv", scope: "openid email" })).json()) as any;
+      expect(code).toMatchObject({ verification_url: `${dev.url}/device`, expires_in: 1800, interval: 0, user_code: expect.stringMatching(/^[A-Z]{4}-[A-Z]{4}$/) });
+      const poll = () => devicePost(dev.url, "/token", { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: code.device_code, client_id: "tv", client_secret: "x" });
+      const pending = await poll();
+      expect([pending.status, await pending.json()]).toEqual([428, { error: "authorization_pending", error_description: "Precondition Required" }]);
+      await dev.approveDevice(code.user_code, { user: "bob" });
+      const done = (await (await poll()).json()) as any;
+      expect(done.refresh_token).toMatch(/^1\/\//);
+      expect(decodeJwt(done.id_token).email).toBe("bob@acme.test");
+      expect((await poll()).status).toBe(400); // single use
+    } finally {
+      await dev.stop();
+    }
+  });
+
+  it("answers slow_down, access_denied, expired_token and restricted scopes", async () => {
+    const code = (await (await devicePost(sim.url, "/device/code", { client_id: CLIENT.client_id, scope: "openid" })).json()) as any;
+    const poll = () => devicePost(sim.url, "/token", { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: code.device_code, client_id: CLIENT.client_id, client_secret: CLIENT.client_secret });
+    expect((await poll()).status).toBe(428);
+    expect(await (await poll()).json()).toMatchObject({ error: "slow_down" });
+    await control("/device", { user_code: code.user_code, deny: true });
+    expect(await (await poll()).json()).toMatchObject({ error: "access_denied" });
+
+    const late = (await (await devicePost(sim.url, "/device/code", { client_id: CLIENT.client_id, scope: "openid" })).json()) as any;
+    await control("/time", { advance_seconds: 1801 });
+    const expired = await devicePost(sim.url, "/token", { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: late.device_code, client_id: CLIENT.client_id, client_secret: CLIENT.client_secret });
+    expect(await expired.json()).toMatchObject({ error: "expired_token" });
+
+    expect((await devicePost(sim.url, "/device/code", { client_id: CLIENT.client_id, scope: GMAIL })).status).toBe(400);
+    expect((await devicePost(sim.url, "/device/code", { client_id: "unknown", scope: "openid" })).status).toBe(401);
+  });
+
+  it("approves from the verification page", async () => {
+    const code = (await (await devicePost(sim.url, "/device/code", { client_id: CLIENT.client_id, scope: "openid" })).json()) as any;
+    const page = await (await fetch(`${sim.url}/device?user_code=${code.user_code}`)).text();
+    expect(page).toContain(`value="${code.user_code}"`);
+    const done = await (await devicePost(sim.url, "/device", { user_code: code.user_code, email: "alice@gmail.com" })).text();
+    expect(done).toContain("all set");
+  });
+});

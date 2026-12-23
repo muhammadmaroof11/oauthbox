@@ -62,6 +62,8 @@ export interface RunningMock {
   reset(): Promise<void>;
   requests(): Promise<Array<{ method: string; path: string; status: number; scenario?: string }>>;
   addUser(user: { email: string } & Record<string, unknown>): Promise<{ email: string; sub: string }>;
+  /** Device flow, the user's side: approve (or deny) the device showing `userCode`. */
+  approveDevice(userCode: string, opts?: { user?: string; deny?: boolean }): Promise<void>;
   /** Authorization-code flow with PKCE, no browser. Returns the token response, or `{ error }`. */
   signIn(opts?: SignInOptions): Promise<Record<string, any>>;
 }
@@ -124,6 +126,8 @@ export async function startGoogleMock(opts: StartOptions = {}): Promise<RunningM
     advanceTime: (seconds) => control("POST", "/time", { advance_seconds: seconds }).then(() => undefined),
     reset: () => control("POST", "/reset").then(() => undefined),
     requests: () => control("GET", "/requests").then((r) => r.requests),
+    approveDevice: (userCode, o = {}) =>
+      control("POST", "/device", { user_code: userCode, user: o.user ?? "alice", deny: o.deny === true }).then(() => undefined),
     addUser: (user) => control("POST", "/users", user).then((r) => r.users[0]),
     signIn: async (o = {}) => {
       const client = { ...DEFAULT_CLIENT, ...o };
