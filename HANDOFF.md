@@ -17,7 +17,7 @@ Contacts (People API). Apps can test every login and API scenario without a real
 | Folder | What | Git history |
 |---|---|---|
 | `google-auth-lab/` | The product: TypeScript core (`core/`), pip package (`python/`), CI and release workflows, docs | 27 commits |
-| `google-auth-lab-testbed/` | Our own tests against real apps: django-allauth, Authlib (Flask, FastAPI), Passport, Auth.js, the Sign in with Google button in Chromium, Google's quickstarts, Inbox Zero. Not for publishing | 10 commits |
+| `google-auth-lab-testbed/` | Our own tests against real apps: django-allauth, Authlib (Flask, FastAPI), Passport, Auth.js, the Sign in with Google button in Chromium, Google's quickstarts, Inbox Zero. Not for publishing | 11 commits |
 
 Left out because they are rebuilt: `node_modules/`, `.venv/`, build output (`dist/`, `python/src/oauthbox/_server/`),
 cloned third-party apps (`google-auth-lab-testbed/vendor/`), and caches.
