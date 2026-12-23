@@ -178,6 +178,7 @@ export class GoogleMock {
       calendar_events: this.config.calendar_events,
       drive_items: this.config.drive_items,
     });
+    for (const sa of this.config.service_accounts ?? []) this.addServiceAccount(sa);
     this.baseline = this.store.snapshot();
   }
 
@@ -203,6 +204,7 @@ export class GoogleMock {
     this.minSeq = this.seq;
     this.requests.length = 0;
     this.devices.clear();
+    for (const sa of this.serviceAccounts.values()) this.addUsers([{ email: sa.email, name: sa.email, hd: "", sub: sa.clientId }]);
     this.userScenario.clear();
     for (const u of usersOf(this.config)) if (u.scenario) this.userScenario.set(u.email, u.scenario);
   }
@@ -461,6 +463,10 @@ export class GoogleMock {
       const err = this.approveDevice(f.user_code ?? "", f.email ?? "", f.action === "deny");
       return this.devicePage(c, err ?? (f.action === "deny" ? "Access denied. You can close this page." : "You're all set. Return to your device."));
     });
+    this.on("GET", "/robot/v1/metadata/x509/:email", (c) => {
+      const sa = this.serviceAccounts.get(decodeURIComponent(c.req.param("email")));
+      return sa ? c.json({ [sa.keyId]: sa.cert }) : googleError(c, 404, "Not Found", "notFound");
+    });
     for (const p of ["/revoke", "/oauth2/revoke", "/o/oauth2/revoke"]) this.on("POST", p, (c) => this.revoke(c));
     for (const p of ["/oauth2/v1/tokeninfo", "/oauth2/v2/tokeninfo"]) {
       this.on("GET", p, (c) => this.tokeninfoV1(c));
@@ -608,7 +614,7 @@ export class GoogleMock {
   private consentPage(c: C, p: Record<string, string>, preselected?: string) {
     const request = escapeHtml(JSON.stringify(p));
     const scopes = (p.scope ?? "").split(/\s+/).filter(Boolean);
-    const users = this.gs.users.all().filter((u) => !preselected || u.email === preselected);
+    const users = this.gs.users.all().filter((u) => (!preselected || u.email === preselected) && !this.serviceAccounts.has(u.email));
     const options = SCENARIOS.map((s) => `<option value="${s}"${s === (p.scenario ?? "success") ? " selected" : ""}>${s}</option>`).join("");
     const buttons = users
       .map(
@@ -744,6 +750,7 @@ ${buttons}
       body.client_secret ??= secret ?? "";
     }
     if (body.grant_type === DEVICE_GRANT) return this.deviceToken(c, body);
+    if (body.grant_type === JWT_BEARER) return this.jwtBearer(c, body);
     const refresh = body.grant_type === "refresh_token";
     const meta = refresh ? undefined : this.codes.get(body.code ?? "");
     const rtRec = refresh ? this.refreshTokens().get(body.refresh_token ?? "") : undefined;
@@ -912,6 +919,88 @@ ${users.map((u) => `<button name="email" value="${escapeHtml(u.email)}">Continue
     }), { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate" } });
   }
 
+  // ---------- service accounts (service-account guide) ----------
+
+  /** Creates a service account and its RSA key; it also exists as a user, so it can own a calendar. */
+  addServiceAccount(sa: MockServiceAccount) {
+    const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const rec: ServiceAccount = {
+      email: sa.client_email,
+      clientId: subFor(sa.client_email),
+      keyId: randomBytes(20).toString("hex"),
+      projectId: sa.project_id ?? sa.client_email.split("@")[1]?.split(".")[0] ?? "test-project",
+      privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }) as string,
+      publicKey,
+      cert: selfSignedCert(publicKey, privateKey),
+      delegation: sa.domain_wide_delegation === true,
+    };
+    this.serviceAccounts.set(rec.email, rec);
+    this.addUsers([{ email: rec.email, name: rec.email, hd: "", sub: rec.clientId }]);
+    return this.serviceAccountKey(rec.email)!;
+  }
+
+  /** The JSON key file, as the Cloud console downloads it, with URLs pointing at the simulator. */
+  serviceAccountKey(email: string) {
+    const sa = this.serviceAccounts.get(email);
+    if (!sa) return undefined;
+    return {
+      type: "service_account",
+      project_id: sa.projectId,
+      private_key_id: sa.keyId,
+      private_key: sa.privateKeyPem,
+      client_email: sa.email,
+      client_id: sa.clientId,
+      auth_uri: `${this.baseUrl}/o/oauth2/auth`,
+      token_uri: `${this.baseUrl}/token`,
+      auth_provider_x509_cert_url: `${this.baseUrl}/oauth2/v1/certs`,
+      client_x509_cert_url: `${this.baseUrl}/robot/v1/metadata/x509/${encodeURIComponent(sa.email)}`,
+      universe_domain: "googleapis.com",
+    };
+  }
+
+  private async jwtBearer(c: C, b: Record<string, string>) {
+    const assertion = b.assertion ?? "";
+    let claims: Record<string, unknown>;
+    try {
+      claims = decodeJwt(assertion);
+    } catch {
+      return oauthError(c, 400, "invalid_grant", "Invalid JWT Signature.");
+    }
+    const sa = this.serviceAccounts.get(String(claims.iss));
+    try {
+      if (!sa) throw new Error("unknown service account");
+      await compactVerify(assertion, sa.publicKey);
+    } catch {
+      return oauthError(c, 400, "invalid_grant", "Invalid JWT Signature.");
+    }
+    const now = Date.now() / 1000;
+    const iat = Number(claims.iat), exp = Number(claims.exp);
+    if (!(exp > now && iat <= now + 300 && exp - iat <= 3600)) {
+      return oauthError(c, 400, "invalid_grant",
+        "Invalid JWT: Token must be a short-lived token (60 minutes) and in a reasonable timeframe. Check your iat and exp values in the JWT claim.");
+    }
+    const audiences = ["https://oauth2.googleapis.com/token", "https://www.googleapis.com/oauth2/v4/token", "https://accounts.google.com/o/oauth2/token"];
+    const aud = String(claims.aud);
+    if (!audiences.includes(aud) && !aud.startsWith(this.baseUrl)) return oauthError(c, 400, "invalid_grant", "Invalid JWT: Failed audience check.");
+    if (typeof claims.target_audience === "string") {
+      // An ID token for calling Cloud Run, IAP or Cloud Functions as this service account.
+      const t = Math.floor(now);
+      const idToken = await this.keys.sign({ iss: this.issuer, aud: claims.target_audience, azp: sa.clientId, sub: sa.clientId, email: sa.email, email_verified: true, iat: t, exp: t + 3600 });
+      return c.json({ id_token: idToken });
+    }
+    const scopes = String(claims.scope ?? "").split(/\s+/).filter(Boolean);
+    if (!scopes.length) return oauthError(c, 400, "invalid_scope", "Invalid OAuth scope or ID token audience provided.");
+    let email = sa.email;
+    if (claims.sub && claims.sub !== sa.email) {
+      if (!sa.delegation) return oauthError(c, 401, "unauthorized_client", "Unauthorized client or scope in request.");
+      const user = this.gs.users.findOneBy("email", String(claims.sub));
+      if (!user) return oauthError(c, 400, "invalid_grant", "Invalid email or User ID");
+      email = user.email;
+    }
+    const t = this.mintTokens(email, sa.clientId, scopes, { refresh: false });
+    return c.json({ access_token: t.at, expires_in: 3599, scope: scopes.join(" "), token_type: "Bearer" });
+  }
+
   private async revoke(c: C) {
     const token = (await readParams(c.req.raw)).token ?? "";
     const at = this.accessTokens().get(token);
@@ -1002,6 +1091,10 @@ ${users.map((u) => `<button name="email" value="${escapeHtml(u.email)}">Continue
   private async apiScenario(c: C, next: Next) {
     const token = this.bearer(c);
     const meta = token ? this.tokens.get(token) : undefined;
+    // A service account has no mailbox: Gmail needs domain-wide delegation (a `sub` claim), as at Google.
+    if (meta && this.serviceAccounts.has(meta.email) && /^\/(upload\/)?gmail\//.test(new URL(c.req.url).pathname)) {
+      return googleError(c, 400, "Precondition check failed.", "failedPrecondition", "FAILED_PRECONDITION");
+    }
     const sc = this.resolve(c, this.info(c, "api"), { bound: meta?.bound, clientId: meta?.clientId, email: meta?.email });
     if (!sc) return next();
     if (sc.fromBound && meta) meta.bound = undefined;
@@ -1236,6 +1329,15 @@ ${users.map((u) => `<button name="email" value="${escapeHtml(u.email)}">Continue
       if (!users.every((u) => typeof u?.email === "string")) return c.json({ error: "Each user needs an email." }, 400);
       this.addUsers(users);
       return c.json({ users: users.map((u) => ({ email: u.email, sub: this.gs.users.findOneBy("email", u.email)?.uid })) });
+    }
+    if (path === "/service-accounts" && m === "POST") {
+      if (typeof body.client_email !== "string") return c.json({ error: "client_email is required." }, 400);
+      return c.json(this.addServiceAccount(body as MockServiceAccount));
+    }
+    const saKey = path.match(/^\/service-accounts\/([^/]+)\/key$/);
+    if (saKey && m === "GET") {
+      const key = this.serviceAccountKey(decodeURIComponent(saKey[1]!));
+      return key ? c.json(key) : c.json({ error: "Unknown service account." }, 404);
     }
     if (path === "/device" && m === "POST") {
       const err = this.approveDevice(String(body.user_code ?? ""), String(body.user ?? "alice"), body.deny === true);

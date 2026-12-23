@@ -64,3 +64,45 @@ describe("googleapis", () => {
     await expect(cal.events.list({ calendarId: "primary", syncToken: delta.data.nextSyncToken! })).rejects.toMatchObject({ status: 410 });
   });
 });
+
+describe("service accounts with google-auth-library", () => {
+  it("gets a token, uses Calendar as itself, Gmail only through delegation, and ID tokens", async () => {
+    const { JWT } = await import("google-auth-library");
+    const key = await google.addServiceAccount({ client_email: "robot@demo-project.iam.gserviceaccount.com", domain_wide_delegation: true });
+    // google-auth-library always posts service-account JWTs to Google's real token URL; intercept() reroutes Google hosts here.
+    const restore = google.intercept();
+    try {
+      const scopes = ["https://www.googleapis.com/auth/calendar", "https://www.googleapis.com/auth/gmail.readonly"];
+      const asItself = new JWT({ email: key.client_email, key: key.private_key, scopes });
+      expect((await asItself.getAccessToken()).token).toMatch(/^ya29\./);
+      const cal = googleapis.calendar({ version: "v3", auth: asItself }); // no rootUrl: intercept() covers it
+      expect((await cal.calendarList.list()).status).toBe(200);
+      const gmailAsItself = googleapis.gmail({ version: "v1", auth: asItself });
+      await expect(gmailAsItself.users.getProfile({ userId: "me" })).rejects.toMatchObject({ status: 400 });
+
+      const asAlice = new JWT({ email: key.client_email, key: key.private_key, scopes, subject: "alice@gmail.com" });
+      const gmail = googleapis.gmail({ version: "v1", auth: asAlice });
+      expect((await gmail.users.getProfile({ userId: "me" })).data.emailAddress).toBe("alice@gmail.com");
+
+      const idToken = await asItself.fetchIdToken("https://my-service.run.app");
+      const verified = await new OAuth2Client({ endpoints: google.endpoints }).verifyIdToken({ idToken, audience: "https://my-service.run.app" });
+      expect(verified.getPayload()?.email).toBe(key.client_email);
+    } finally {
+      restore();
+    }
+  });
+
+  it("refuses delegation when it is not enabled, and a JWT signed by another key", async () => {
+    const { JWT } = await import("google-auth-library");
+    const key = await google.addServiceAccount({ client_email: "plain@demo-project.iam.gserviceaccount.com" });
+    const restore = google.intercept();
+    try {
+      const scopes = ["https://www.googleapis.com/auth/gmail.readonly"];
+      await expect(new JWT({ email: key.client_email, key: key.private_key, scopes, subject: "alice@gmail.com" }).getAccessToken()).rejects.toThrow(/unauthorized_client/);
+      const other = await google.addServiceAccount({ client_email: "other@demo-project.iam.gserviceaccount.com" });
+      await expect(new JWT({ email: key.client_email, key: other.private_key, scopes }).getAccessToken()).rejects.toThrow(/Invalid JWT Signature/);
+    } finally {
+      restore();
+    }
+  });
+});

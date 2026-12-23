@@ -84,6 +84,17 @@ class GoogleMock:
     def users(self) -> list:
         return self._control("GET", "/users")["users"]
 
+    def add_service_account(self, client_email: str, *, domain_wide_delegation: bool = False,
+                            project_id: Optional[str] = None) -> dict:
+        """Create a service account. Returns its JSON key file, whose token_uri points at the simulator."""
+        body = {"client_email": client_email, "domain_wide_delegation": domain_wide_delegation}
+        if project_id:
+            body["project_id"] = project_id
+        return self._control("POST", "/service-accounts", body)
+
+    def service_account_key(self, client_email: str) -> dict:
+        return self._control("GET", f"/service-accounts/{client_email}/key")
+
     def approve_device(self, user_code: str, user: str = "alice", deny: bool = False) -> None:
         """Device flow, the user's side: approve (or deny) the device showing ``user_code``."""
         self._control("POST", "/device", {"user_code": user_code, "user": user, "deny": deny})

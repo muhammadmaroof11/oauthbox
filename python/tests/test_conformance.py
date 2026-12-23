@@ -128,3 +128,23 @@ def test_device_flow_with_requests(google):
         "client_id": "tv", "client_secret": "x"}).json()
     claims = id_token.verify_oauth2_token(tokens["id_token"], GoogleRequest(), "tv")
     assert claims["email"] == "bob@acme.test" and tokens["refresh_token"].startswith("1//")
+
+
+def test_service_account_with_google_auth(google):
+    from google.oauth2 import service_account
+
+    info = google.add_service_account("robot@demo-project.iam.gserviceaccount.com", domain_wide_delegation=True)
+    creds = service_account.Credentials.from_service_account_info(info, scopes=[CAL, GMAIL])
+    cal = google.build("calendar", "v3", credentials=creds)
+    assert "items" in cal.calendarList().list().execute()
+    with pytest.raises(HttpError) as err:
+        google.build("gmail", "v1", credentials=creds).users().getProfile(userId="me").execute()
+    assert err.value.resp.status == 400  # no mailbox without delegation
+
+    gmail = google.build("gmail", "v1", credentials=creds.with_subject("alice@gmail.com"))
+    assert gmail.users().getProfile(userId="me").execute()["emailAddress"] == "alice@gmail.com"
+
+    id_creds = service_account.IDTokenCredentials.from_service_account_info(info, target_audience="https://api.example.com")
+    id_creds.refresh(GoogleRequest())
+    claims = id_token.verify_token(id_creds.token, GoogleRequest(), "https://api.example.com", certs_url=f"{google.url}/oauth2/v1/certs")
+    assert claims["email"] == info["client_email"]

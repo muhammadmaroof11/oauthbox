@@ -7,13 +7,22 @@ export interface Hooks { beforeAll: Hook; afterAll: Hook; beforeEach: Hook }
 /**
  * Call at the top of a test file. Uses the runner's global hooks (Jest; Vitest with `globals: true`),
  * or pass them: `useGoogleMock({}, { beforeAll, afterAll, beforeEach })` with the imports from "vitest".
+ * `{ intercept: true }` also reroutes requests for Google's hosts to the simulator for the whole file.
  */
-export function useGoogleMock(opts: StartOptions = {}, hooks: Hooks = globalThis as unknown as Hooks): RunningMock {
+export function useGoogleMock(
+  opts: StartOptions & { intercept?: boolean } = {},
+  hooks: Hooks = globalThis as unknown as Hooks,
+): RunningMock {
   let running: RunningMock | undefined;
+  let restore: (() => void) | undefined;
   hooks.beforeAll(async () => {
     running = await startGoogleMock(opts);
+    if (opts.intercept) restore = running.intercept();
   });
-  hooks.afterAll(() => running?.stop());
+  hooks.afterAll(() => {
+    restore?.();
+    return running?.stop();
+  });
   hooks.beforeEach(() => running?.reset());
   return new Proxy({} as RunningMock, {
     get(_target, key) {

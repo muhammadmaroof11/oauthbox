@@ -3,6 +3,7 @@ import { createServer as createNetServer } from "node:net";
 import type { Server } from "node:http";
 import { createServer, serve } from "@emulators/core";
 import { GoogleMock } from "./mock.js";
+import { interceptGoogle } from "./intercept.js";
 import { loadConfig, type MockConfig } from "./seed.js";
 
 import type { ScenarioName } from "./scenarios.js";
@@ -62,6 +63,15 @@ export interface RunningMock {
   reset(): Promise<void>;
   requests(): Promise<Array<{ method: string; path: string; status: number; scenario?: string }>>;
   addUser(user: { email: string } & Record<string, unknown>): Promise<{ email: string; sub: string }>;
+  /**
+   * Sends this process's requests for Google's hosts (googleapis.com, accounts.google.com) to the simulator,
+   * for libraries that hard-code Google's URLs. Returns a function that undoes it.
+   */
+  intercept(): () => void;
+  /** Creates a service account; returns its JSON key file (token_uri points at the simulator). */
+  addServiceAccount(sa: { client_email: string; project_id?: string; domain_wide_delegation?: boolean }): Promise<Record<string, string>>;
+  /** The JSON key file of a seeded service account. */
+  serviceAccountKey(email: string): Promise<Record<string, string>>;
   /** Device flow, the user's side: approve (or deny) the device showing `userCode`. */
   approveDevice(userCode: string, opts?: { user?: string; deny?: boolean }): Promise<void>;
   /** Authorization-code flow with PKCE, no browser. Returns the token response, or `{ error }`. */
@@ -126,6 +136,9 @@ export async function startGoogleMock(opts: StartOptions = {}): Promise<RunningM
     advanceTime: (seconds) => control("POST", "/time", { advance_seconds: seconds }).then(() => undefined),
     reset: () => control("POST", "/reset").then(() => undefined),
     requests: () => control("GET", "/requests").then((r) => r.requests),
+    intercept: () => interceptGoogle(baseUrl),
+    addServiceAccount: (sa) => control("POST", "/service-accounts", sa),
+    serviceAccountKey: (email) => control("GET", `/service-accounts/${encodeURIComponent(email)}/key`),
     approveDevice: (userCode, o = {}) =>
       control("POST", "/device", { user_code: userCode, user: o.user ?? "alice", deny: o.deny === true }).then(() => undefined),
     addUser: (user) => control("POST", "/users", user).then((r) => r.users[0]),
