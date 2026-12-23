@@ -10,7 +10,7 @@ Not affiliated with or endorsed by Google. Built on [emulate](https://github.com
 Google package (Apache-2.0), used unmodified as a library; see `NOTICE` and `THIRD_PARTY_NOTICES.md`.
 
 - [Install](#install) · [Quickstart](#quickstart-python) · [pytest](#pytest) · [Django allauth](#django-allauth) · [Node and TypeScript](#node-and-typescript)
-- [Scenarios](#scenarios) · [Seed file](#seed-file) · [Control API](#control-api) · [Endpoints](#endpoints)
+- [Flows and versions](#flows-and-versions) · [Scenarios](#scenarios) · [Seed file](#seed-file) · [Control API](#control-api) · [Endpoints](#endpoints)
 - [How faithful is it?](#how-faithful-is-it) · [Development](#development)
 
 ## Install
@@ -170,12 +170,58 @@ it("handles a Gmail rate limit", async () => {
 
 Outside a test runner, `const google = await startGoogleMock({ port: 0, seed })` gives the same object; call
 `google.stop()` when done. It has `url`, `endpoints`, `rootUrl`, `signIn()`, `nextScenario()`,
-`setScenario()`, `clearScenarios()`, `advanceTime()`, `reset()`, `requests()` and `addUser()`.
+`setScenario()`, `clearScenarios()`, `advanceTime()`, `reset()`, `requests()`, `addUser()`,
+`approveDevice()`, `addServiceAccount()`, `serviceAccountKey()` and `intercept()`.
 
-Unlike the Python package, nothing is patched in Node. Pass `endpoints` to `OAuth2Client` and `rootUrl` to
-each `googleapis` service, or set it once with `googleapis.options({ rootUrl: google.rootUrl })`.
+By default nothing is patched in Node. Pass `endpoints` to `OAuth2Client` and `rootUrl` to each `googleapis`
+service, or set it once with `googleapis.options({ rootUrl: google.rootUrl })`.
+
+Some code can't be pointed anywhere. google-auth-library's service-account client always posts to Google's
+real token URL, and some apps hard-code `googleapis.com`. For that code, `google.intercept()` (or
+`useGoogleMock({ intercept: true })`) reroutes this process's requests for `*.googleapis.com` and
+`accounts.google.com` to the simulator, in both `node:https` and `fetch`. Call the function it returns to undo it.
 google-auth-library stops refreshing on a 401 once it knows the token's `expiry_date`, unless you set
 `forceRefreshOnFailure: true`. So after `advanceTime()` your app sees the 401, as it would with Google.
+
+## Flows and versions
+
+| Flow | How apps use it | oauthbox |
+|---|---|---|
+| Authorization code (web server, installed and mobile apps), with or without PKCE | most sign-ins | Yes. Loopback redirect URIs match on any port |
+| Implicit: `response_type=token`, `id_token`, `token id_token` | older browser apps | Yes. Answers in the URL fragment; `id_token` needs a `nonce` |
+| Refresh token, incremental consent, `prompt=none`, revoke | long-lived access | Yes |
+| Device (`/device/code`, then polling with `urn:ietf:params:oauth:grant-type:device_code`) | TVs, CLIs | Yes. Only the scopes Google allows for devices; approve on `/device` or with `approve_device()` |
+| Service account JWT (`urn:ietf:params:oauth:grant-type:jwt-bearer`) | server-to-server | Yes. Key files from `add_service_account()`, domain-wide delegation with `sub`, ID tokens with `target_audience` |
+| OAuth 2.1 rules (PKCE S256 required, no implicit) | stricter clients | With `oauth21: true` or `--oauth21`. Google itself follows OAuth 2.0 |
+| One Tap / "Sign in with Google" button | many websites | Not yet |
+
+There is no OAuth 2.2. Apps differ in two ways: OAuth 2.0 versus the stricter 2.1 draft, and which of Google's
+endpoint URLs they call. oauthbox answers all of these URLs, each with its own response fields:
+
+| What | Paths | Shape |
+|---|---|---|
+| Token | `/token`, `/o/oauth2/token`, `/oauth2/v3/token`, `/oauth2/v4/token` | the same token response |
+| Userinfo (OpenID Connect) | `/v1/userinfo`, `/oauth2/v3/userinfo` | `sub`, `email_verified` |
+| Userinfo (legacy) | `/oauth2/v1/userinfo`, `/oauth2/v2/userinfo`, `/userinfo/v2/me` | `id`, `verified_email` |
+| Tokeninfo | `/tokeninfo`, `/oauth2/v3/tokeninfo` | every value a string |
+| Tokeninfo (legacy) | `/oauth2/v1/tokeninfo`, `/oauth2/v2/tokeninfo` | `issued_to`, `user_id`, numbers and booleans |
+| Authorize | `/o/oauth2/v2/auth`, `/o/oauth2/auth` | the same |
+| Revoke | `/revoke`, `/oauth2/revoke`, `/o/oauth2/revoke` | the same |
+| Certs | `/oauth2/v3/certs` (JWKS), `/oauth2/v1/certs` (X.509 PEM), `/robot/v1/metadata/x509/{service account}` | |
+
+Service accounts in Python:
+
+```python
+from google.oauth2 import service_account
+
+info = google.add_service_account("robot@my-project.iam.gserviceaccount.com", domain_wide_delegation=True)
+creds = service_account.Credentials.from_service_account_info(info, scopes=[GMAIL])   # token_uri is the simulator
+gmail = google.build("gmail", "v1", credentials=creds.with_subject("alice@gmail.com"))
+```
+
+Device flow: `POST {url}/device/code` with `client_id` and `scope`, then `google.approve_device(user_code, user="bob")`
+in place of the person typing the code, then poll `/token`. Set `device_poll_interval: 0` in the seed file to poll
+without waiting in tests.
 
 ## Scenarios
 
@@ -304,6 +350,8 @@ All under `/__mock`, JSON in and out.
 | `GET /users`, `POST /users` | List users; add one (`{email, ...}`) or several (`{users: [...]}`) |
 | `POST /time {advance_seconds}` | Age tokens and codes |
 | `POST /keys/rotate` | New signing key |
+| `POST /device {user_code, user?, deny?}` | Approve or deny a device |
+| `POST /service-accounts {client_email, domain_wide_delegation?}`, `GET /service-accounts/{email}/key` | Create a service account; get its JSON key file |
 | `GET /scenarios`, `GET /health` | Scenario names; liveness |
 
 ## Endpoints
@@ -316,7 +364,8 @@ Google's paths, one port.
 | `GET /oauth2/v3/certs` | JWKS: current and previous key |
 | `GET /oauth2/v1/certs` | kid to X.509 certificate PEM, as google-auth and allauth read it |
 | `GET /o/oauth2/v2/auth` | Consent page with users, a scenario dropdown and Deny; or headless with `login_hint` + `scenario` |
-| `POST /token` (also `/oauth2/token`, `/oauth2/v4/token`) | `ya29.` access tokens, `1//` refresh tokens, `expires_in` 3599; `client_secret_post` or `_basic` |
+| `POST /token` (and the older token paths above) | `ya29.` access tokens, `1//` refresh tokens, `expires_in` 3599; `client_secret_post` or `_basic`; authorization code, refresh, device and JWT-bearer grants |
+| `POST /device/code` | Device flow: `device_code`, `user_code`, `verification_url`, `expires_in` 1800, `interval` |
 | `GET /v1/userinfo`, `/oauth2/v3/userinfo` | OIDC shape |
 | `GET /oauth2/v2/userinfo` | Legacy shape: `id`, `verified_email` |
 | `GET/POST /tokeninfo` | ID token claims as strings, or access token info |
@@ -352,7 +401,10 @@ Not documented by Google, so written from what client libraries and developers r
 Google's docs show an older ID token example with `"email_verified": "true"` as a string. Current tokens use a
 boolean, and so does oauthbox.
 
-Not in v1: One Tap, Drive, People API, push notifications (`watch`), the device flow.
+Not in v1: One Tap, Drive, People API, push notifications (`watch`).
+
+The device-flow, service-account and implicit-flow fields and errors follow Google's guides for each flow. One
+exception: Google does not document the body for an expired device code. oauthbox answers `expired_token`, as RFC 8628 does.
 
 ## Development
 
