@@ -123,3 +123,20 @@ describe("routeGoogle", () => {
     expect(fulfilled.body.toString()).toContain("google.accounts");
   });
 });
+
+describe("googleapis Drive", () => {
+  it("creates with media, lists with q, downloads, and follows changes", async () => {
+    const { Readable } = await import("node:stream");
+    const drive = googleapis.drive({ version: "v3", auth: client(await google.signIn({ scopes: ["openid", "https://www.googleapis.com/auth/drive"] })), rootUrl: google.rootUrl });
+    const start = (await drive.changes.getStartPageToken()).data.startPageToken!;
+    const created = await drive.files.create({ requestBody: { name: "photo.png" }, media: { mimeType: "image/png", body: Readable.from(Buffer.from("PNGDATA")) }, fields: "id,size" });
+    expect(created.data.size).toBe("7");
+    const list = await drive.files.list({ q: "name = 'photo.png' and trashed = false", fields: "files(id)" });
+    expect(list.data.files).toEqual([{ id: created.data.id }]);
+    const content = await drive.files.get({ fileId: created.data.id!, alt: "media" }, { responseType: "text" });
+    expect(content.data).toBe("PNGDATA");
+    const changes = await drive.changes.list({ pageToken: start });
+    expect(changes.data.changes!.map((c) => c.fileId)).toContain(created.data.id);
+    await expect(drive.files.get({ fileId: "missing" })).rejects.toMatchObject({ status: 404 });
+  });
+});

@@ -528,3 +528,103 @@ describe("Google Identity Services", () => {
     expect(decodeJwt(json.id_token).email).toBe("alice@gmail.com");
   });
 });
+
+describe("Drive", () => {
+  const DRIVE = "https://www.googleapis.com/auth/drive";
+  const drive = async () => (await login({ scope: `openid email ${DRIVE}` })).access_token as string;
+  const j = (t: string, path: string, init: RequestInit = {}) => api(path, t, init).then(async (r) => ({ status: r.status, body: r.status === 204 ? null : ((await r.json()) as any), headers: r.headers }));
+  const multipart = (meta: object, content: string, type = "text/plain") => {
+    const b = "mp";
+    return { body: [`--${b}`, "Content-Type: application/json; charset=UTF-8", "", JSON.stringify(meta), `--${b}`, `Content-Type: ${type}`, "", content, `--${b}--`, ""].join("\r\n"), type: `multipart/related; boundary=${b}` };
+  };
+
+  it("creates with a multipart upload, returns default or chosen fields, downloads content", async () => {
+    const t = await drive();
+    const m = multipart({ name: "notes.txt" }, "hello drive");
+    const created = await j(t, "/upload/drive/v3/files?uploadType=multipart", { method: "POST", body: m.body, headers: { "content-type": m.type } });
+    expect(created.body).toEqual({ kind: "drive#file", id: expect.any(String), name: "notes.txt", mimeType: "text/plain" });
+    const full = await j(t, `/drive/v3/files/${created.body.id}?fields=id,size,parents,owners(emailAddress)`);
+    expect(full.body).toEqual({ id: created.body.id, size: "11", parents: ["root"], owners: [{ emailAddress: "alice@gmail.com" }] });
+    expect(await (await api(`/drive/v3/files/${created.body.id}?alt=media`, t)).text()).toBe("hello drive");
+  });
+
+  it("searches with Google's query syntax and pages results", async () => {
+    const t = await drive();
+    const folder = (await j(t, "/drive/v3/files", { method: "POST", body: JSON.stringify({ name: "Reports", mimeType: "application/vnd.google-apps.folder" }) })).body;
+    for (const name of ["Q1 report", "Q2 report", "budget"]) {
+      await j(t, "/drive/v3/files", { method: "POST", body: JSON.stringify({ name, parents: [folder.id], mimeType: "text/plain" }) });
+    }
+    const q = encodeURIComponent(`'${folder.id}' in parents and name contains 'report' and trashed = false and mimeType != 'application/vnd.google-apps.folder'`);
+    const found = await j(t, `/drive/v3/files?q=${q}&orderBy=name&pageSize=1&fields=nextPageToken,files(name)`);
+    expect(found.body).toEqual({ nextPageToken: "1", files: [{ name: "Q1 report" }] });
+    const bad = await j(t, `/drive/v3/files?q=${encodeURIComponent("name ~ 'x'")}`);
+    expect(bad.status).toBe(400);
+    expect(bad.body.error.errors[0]).toMatchObject({ reason: "invalid", location: "q" });
+  });
+
+  it("updates content, copies, trashes, empties the trash, deletes folders with their contents", async () => {
+    const t = await drive();
+    const f = (await j(t, "/drive/v3/files", { method: "POST", body: JSON.stringify({ name: "a.txt", mimeType: "text/plain" }) })).body;
+    await api(`/upload/drive/v3/files/${f.id}?uploadType=media`, t, { method: "PATCH", body: "v2", headers: { "content-type": "text/plain" } });
+    expect(await (await api(`/drive/v3/files/${f.id}?alt=media`, t)).text()).toBe("v2");
+    const copy = (await j(t, `/drive/v3/files/${f.id}/copy?fields=name`, { method: "POST", body: "{}" })).body;
+    expect(copy.name).toBe("Copy of a.txt");
+    await j(t, `/drive/v3/files/${f.id}`, { method: "PATCH", body: JSON.stringify({ trashed: true }) });
+    expect((await j(t, `/drive/v3/files?q=${encodeURIComponent("trashed = true")}`)).body.files).toHaveLength(1);
+    expect((await api("/drive/v3/files/trash", t, { method: "DELETE" })).status).toBe(204);
+    const gone = await j(t, `/drive/v3/files/${f.id}`);
+    expect(gone.status).toBe(404);
+    expect(gone.body.error).toMatchObject({ code: 404, message: `File not found: ${f.id}.` });
+
+    const dir = (await j(t, "/drive/v3/files", { method: "POST", body: JSON.stringify({ name: "d", mimeType: "application/vnd.google-apps.folder" }) })).body;
+    const inner = (await j(t, "/drive/v3/files", { method: "POST", body: JSON.stringify({ name: "in", parents: [dir.id] }) })).body;
+    expect((await api(`/drive/v3/files/${dir.id}`, t, { method: "DELETE" })).status).toBe(204);
+    expect((await j(t, `/drive/v3/files/${inner.id}`)).status).toBe(404);
+  });
+
+  it("resumable upload in chunks, with 308 Resume Incomplete in between", async () => {
+    const t = await drive();
+    const start = await api("/upload/drive/v3/files?uploadType=resumable", t, { method: "POST", body: JSON.stringify({ name: "big.bin" }), headers: { "x-upload-content-type": "application/octet-stream", "x-upload-content-length": "10" } });
+    expect(start.status).toBe(200);
+    const session = start.headers.get("location")!;
+    expect(session).toContain("upload_id=");
+    const first = await fetch(session, { method: "PUT", body: "01234", headers: { "content-range": "bytes 0-4/10" } });
+    expect([first.status, first.headers.get("range")]).toEqual([308, "bytes=0-4"]);
+    const status = await fetch(session, { method: "PUT", headers: { "content-range": "bytes */10" } });
+    expect(status.status).toBe(308);
+    const last = await fetch(session, { method: "PUT", body: "56789", headers: { "content-range": "bytes 5-9/10" } });
+    const file = (await last.json()) as any;
+    expect(await (await api(`/drive/v3/files/${file.id}?alt=media`, t)).text()).toBe("0123456789");
+  });
+
+  it("changes feed: a start token, then creates, updates and removals", async () => {
+    const t = await drive();
+    const { startPageToken } = (await j(t, "/drive/v3/changes/startPageToken")).body;
+    const f = (await j(t, "/drive/v3/files", { method: "POST", body: JSON.stringify({ name: "watched" }) })).body;
+    await api(`/drive/v3/files/${f.id}`, t, { method: "DELETE" });
+    const list = (await j(t, `/drive/v3/changes?pageToken=${startPageToken}`)).body;
+    expect(list.kind).toBe("drive#changeList");
+    expect(list.changes.map((c: any) => [c.fileId, c.removed])).toEqual([[f.id, true], [f.id, true]]);
+    expect(Number(list.newStartPageToken)).toBeGreaterThan(Number(startPageToken));
+    expect((await j(t, `/drive/v3/changes?pageToken=${list.newStartPageToken}`)).body.changes).toEqual([]);
+  });
+
+  it("shares files with permissions, and about needs fields", async () => {
+    const t = await drive();
+    const f = (await j(t, "/drive/v3/files", { method: "POST", body: JSON.stringify({ name: "shared" }) })).body;
+    const p = (await j(t, `/drive/v3/files/${f.id}/permissions`, { method: "POST", body: JSON.stringify({ type: "user", role: "writer", emailAddress: "bob@acme.test" }) })).body;
+    expect(p).toEqual({ kind: "drive#permission", id: expect.any(String), type: "user", role: "writer" });
+    expect((await j(t, `/drive/v3/files/${f.id}/permissions`, { method: "POST", body: JSON.stringify({ type: "user", role: "boss", emailAddress: "x@y" }) })).status).toBe(400);
+    const writers = await j(t, `/drive/v3/files?q=${encodeURIComponent("'bob@acme.test' in writers")}&fields=files(name)`);
+    expect(writers.body.files).toEqual([{ name: "shared" }]);
+    expect((await j(t, "/drive/v3/about")).status).toBe(400);
+    const about = (await j(t, "/drive/v3/about?fields=user(emailAddress),storageQuota")).body;
+    expect(about.user.emailAddress).toBe("alice@gmail.com");
+    expect(about.storageQuota.limit).toBe(String(15 * 1024 ** 3));
+  });
+
+  it("checks Drive scopes", async () => {
+    const t = (await login({ scope: "openid email" })).access_token;
+    expect((await api("/drive/v3/files", t)).status).toBe(403);
+  });
+});

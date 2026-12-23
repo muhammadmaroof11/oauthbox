@@ -197,11 +197,21 @@ class GoogleMock:
                 kw.setdefault("static_discovery", True)
             return real(service, version, *args, **kw)
 
+        # Media uploads: googleapiclient swaps in the endpoint's host but keeps https; the simulator is http.
+        real_fix = discovery._fix_up_media_path_base_url
+
+        def fix_media_url(media_url, base_url):
+            from urllib.parse import urlparse
+            fixed, base = urlparse(real_fix(media_url, base_url)), urlparse(base_url)
+            return fixed._replace(scheme=base.scheme).geturl() if base.netloc == fixed.netloc else fixed.geturl()
+
         discovery.build = build
+        discovery._fix_up_media_path_base_url = fix_media_url
         try:
             yield
         finally:
             discovery.build = real
+            discovery._fix_up_media_path_base_url = real_fix
 
     @contextlib.contextmanager
     def patch_google_auth(self) -> Iterator[None]:

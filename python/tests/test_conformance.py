@@ -171,3 +171,35 @@ def test_gsi_credential_verifies_like_a_button_sign_in(google):
     assert claims["email"] == "bob@acme.test" and claims["nonce"] == "n2" and "jti" in claims
     with pytest.raises(ValueError):
         id_token.verify_oauth2_token(google.gsi_credential(scenario=Scenario.ID_TOKEN_BAD_SIGNATURE), GoogleRequest(), DEFAULT_CLIENT["client_id"])
+
+
+def test_drive_with_google_api_python_client(google):
+    import io
+
+    from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
+
+    creds = google.credentials(google.sign_in(scopes=("openid", "https://www.googleapis.com/auth/drive")))
+    drive = google.build("drive", "v3", credentials=creds)
+    folder = drive.files().create(body={"name": "Invoices", "mimeType": "application/vnd.google-apps.folder"}, fields="id").execute()
+    data = b"x" * (600 * 1024)  # bigger than one 256 KiB chunk, so the resumable upload takes several PUTs
+    media = MediaIoBaseUpload(io.BytesIO(data), mimetype="application/pdf", chunksize=256 * 1024, resumable=True)
+    request = drive.files().create(body={"name": "march.pdf", "parents": [folder["id"]]}, media_body=media, fields="id,size")
+    response = None
+    while response is None:
+        _, response = request.next_chunk()
+    assert response["size"] == str(len(data))
+
+    found = drive.files().list(q=f"'{folder['id']}' in parents and name contains 'march'", fields="files(id,name)").execute()
+    assert [f["name"] for f in found["files"]] == ["march.pdf"]
+
+    buf = io.BytesIO()
+    downloader = MediaIoBaseDownload(buf, drive.files().get_media(fileId=response["id"]))
+    done = False
+    while not done:
+        _, done = downloader.next_chunk()
+    assert buf.getvalue() == data
+
+    token = drive.changes().getStartPageToken().execute()["startPageToken"]
+    drive.files().delete(fileId=response["id"]).execute()
+    changes = drive.changes().list(pageToken=token).execute()
+    assert changes["changes"][0]["removed"] is True

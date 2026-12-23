@@ -19,6 +19,7 @@ import { compactVerify, decodeJwt } from "jose";
 import { APPLIES, SCENARIOS, isScenario, type Phase, type RequestInfo, type ScenarioName } from "./scenarios.js";
 import { KeyRing, atHash, selfSignedCert } from "./keys.js";
 import { gsiClientScript } from "./gsi.js";
+import { driveRoutes } from "./drive.js";
 import { clientsOf, subFor, usersOf, type MockConfig, type MockServiceAccount, type MockUser } from "./seed.js";
 
 type C = Context<AppEnv>;
@@ -58,7 +59,7 @@ export interface LoggedRequest { at: string; method: string; path: string; query
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function googleError(c: C, code: number, message: string, reason: string, status?: string, domain = "global", extra: Record<string, string> = {}) {
+export function googleError(c: C, code: number, message: string, reason: string, status?: string, domain = "global", extra: Record<string, string> = {}) {
   return c.json({ error: { code, message, errors: [{ message, domain, reason, ...extra }], ...(status ? { status } : {}) } }, code as 400);
 }
 // Bodies as Google's Calendar error guide shows them (no "status" field):
@@ -122,6 +123,7 @@ export class GoogleMock {
   private scenarioUsed = new WeakMap<Request, string>();
   private devices = new Map<string, DeviceGrant>();
   private serviceAccounts = new Map<string, ServiceAccount>();
+  private drive?: { reset(): void };
 
   constructor(readonly config: MockConfig, readonly baseUrl: string) {}
 
@@ -205,6 +207,7 @@ export class GoogleMock {
     this.minSeq = this.seq;
     this.requests.length = 0;
     this.devices.clear();
+    this.drive?.reset();
     for (const sa of this.serviceAccounts.values()) this.addUsers([{ email: sa.email, name: sa.email, hd: "", sub: sa.clientId }]);
     this.userScenario.clear();
     for (const u of usersOf(this.config)) if (u.scenario) this.userScenario.set(u.email, u.scenario);
@@ -490,7 +493,7 @@ export class GoogleMock {
     // API scenarios run before every API handler, ours and emulate's.
     app.use("*", async (c, next) => {
       const path = new URL(c.req.url).pathname;
-      if (c.req.header(INTERNAL) || !/^\/(upload\/)?(gmail|calendar)\/|^\/oauth2\/v[123]\/userinfo|^\/v1\/userinfo|^\/userinfo\/v2\/me/.test(path)) return next();
+      if (c.req.header(INTERNAL) || !/^\/(upload\/)?(gmail|calendar|drive)\/|^\/oauth2\/v[123]\/userinfo|^\/v1\/userinfo|^\/userinfo\/v2\/me/.test(path)) return next();
       // emulate reads only the Authorization header: move an access_token query parameter there.
       const queryToken = c.req.header("authorization") ? undefined : c.req.query("access_token");
       if (queryToken) {
@@ -499,7 +502,9 @@ export class GoogleMock {
         (c.req as { raw: Request }).raw = new Request(c.req.raw, { headers });
       }
       // Answer bad tokens here so every API gives the same 401 body (emulate's routes word it differently).
-      const guarded = (async () => (/userinfo/.test(path) || !(this.authed(c, []) instanceof Response) ? next() : this.authed(c, []))) as Next;
+      // A resumable upload's session URI is its own credential: Google takes the chunks without a token.
+      const open = /userinfo/.test(path) || (path.startsWith("/upload/drive/") && !!c.req.query("upload_id"));
+      const guarded = (async () => (open || !(this.authed(c, []) instanceof Response) ? next() : this.authed(c, []))) as Next;
       return this.apiScenario(c, guarded);
     });
 
@@ -525,6 +530,9 @@ export class GoogleMock {
     });
 
     this.calendarRoutes();
+    this.drive = driveRoutes({
+      on: (m, p, h) => this.on(m, p, h), authed: (c, s) => this.authed(c, s), gs: () => this.gs, baseUrl: this.baseUrl, googleError,
+    });
     for (const p of ["/batch/gmail/v1", "/batch/calendar/v3", "/batch"]) this.on("POST", p, (c) => this.batch(c));
     for (const m of ["POST", "PUT"]) this.on(m, "/upload/gmail/*", (c) => this.gmailUpload(c));
   }
