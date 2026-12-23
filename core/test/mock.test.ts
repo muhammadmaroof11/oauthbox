@@ -457,3 +457,25 @@ describe("device flow", () => {
     expect(done).toContain("all set");
   });
 });
+
+describe("OAuth 2.1 mode", () => {
+  it("requires PKCE with S256 and refuses the implicit flow; Google mode allows both", async () => {
+    const strict = await startGoogleMock({ seed: { oauth21: true } });
+    try {
+      const base = { client_id: "c", redirect_uri: "http://localhost:3000/cb", scope: "openid", login_hint: "alice", scenario: "success", state: "s" };
+      const go = (url: string, q: Record<string, string>) => fetch(`${url}/o/oauth2/v2/auth?${new URLSearchParams(q)}`, { redirect: "manual" });
+      const noPkce = new URL((await go(strict.url, { ...base, response_type: "code" })).headers.get("location")!);
+      expect(noPkce.searchParams.get("error")).toBe("invalid_request");
+      const plain = new URL((await go(strict.url, { ...base, response_type: "code", code_challenge: "abc", code_challenge_method: "plain" })).headers.get("location")!);
+      expect(plain.searchParams.get("error")).toBe("invalid_request");
+      expect((await go(strict.url, { ...base, response_type: "token" })).status).toBe(400);
+      expect((await strict.signIn()).access_token).toMatch(/^ya29\./); // signIn uses S256
+      const d = (await (await fetch(`${strict.url}/.well-known/openid-configuration`)).json()) as any;
+      expect(d.code_challenge_methods_supported).toEqual(["S256"]);
+      const google = { ...base, client_id: CLIENT.client_id, redirect_uri: CLIENT.redirect_uris[0]!, response_type: "code" };
+      expect(new URL((await go(sim.url, google)).headers.get("location")!).searchParams.get("code")).toBeTruthy();
+    } finally {
+      await strict.stop();
+    }
+  });
+});

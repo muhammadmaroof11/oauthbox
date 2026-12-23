@@ -436,7 +436,7 @@ export class GoogleMock {
         scopes_supported: ["openid", "email", "profile"],
         token_endpoint_auth_methods_supported: ["client_secret_post", "client_secret_basic"],
         claims_supported: ["aud", "email", "email_verified", "exp", "family_name", "given_name", "iat", "iss", "name", "picture", "sub"],
-        code_challenge_methods_supported: ["plain", "S256"],
+        code_challenge_methods_supported: this.config.oauth21 ? ["S256"] : ["plain", "S256"],
         device_authorization_endpoint: `${this.baseUrl}/device/code`,
         grant_types_supported: ["authorization_code", "refresh_token", DEVICE_GRANT, JWT_BEARER],
       }),
@@ -590,10 +590,18 @@ export class GoogleMock {
       }
     }
     const responseType = responseTypeOf(p);
-    if (responseType !== "code" && !IMPLICIT_TYPES.has(responseType)) {
+    if (responseType !== "code" && (!IMPLICIT_TYPES.has(responseType) || this.config.oauth21)) {
       return this.errorPage(c, 400, "unsupported_response_type", `Unsupported response_type '${p.response_type}'.`);
     }
     if (responseType.includes("id_token") && !p.nonce) return this.errorPage(c, 400, "invalid_request", "Missing required parameter: nonce");
+    if (this.config.oauth21 && !(p.code_challenge && p.code_challenge_method === "S256")) {
+      // OAuth 2.1 (draft-ietf-oauth-v2-1, section 4.1.1): PKCE is required, and S256 is the method to use.
+      const back = new URL(p.redirect_uri);
+      back.searchParams.set("error", "invalid_request");
+      back.searchParams.set("error_description", "code_challenge with code_challenge_method=S256 is required (OAuth 2.1 mode)");
+      if (p.state) back.searchParams.set("state", p.state);
+      return c.redirect(back.toString(), 302);
+    }
     const hinted = this.findUser(p.login_hint);
     if (p.prompt === "none") {
       const back = new URL(p.redirect_uri);
