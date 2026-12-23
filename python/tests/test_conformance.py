@@ -217,3 +217,15 @@ def test_contacts_with_google_api_python_client(google):
     with pytest.raises(HttpError) as err:
         people.people().connections().list(resourceName="people/me", personFields="names", syncToken=delta["nextSyncToken"]).execute()
     assert err.value.resp.status == 400 and "EXPIRED_SYNC_TOKEN" in err.value.content.decode()
+
+
+def test_agent_instructions_ship_and_name_every_scenario():
+    import subprocess
+    import sys
+
+    out = subprocess.run([sys.executable, "-m", "oauthbox", "agents"], capture_output=True, text=True, check=True).stdout
+    assert out.startswith("# oauthbox: instructions for AI agents")
+    missing = [s for s in SCENARIOS if f"`{s}`" not in out]
+    assert not missing, missing
+    for helper in ("next_scenario", "advance_time", "intercept", "approve_device", "add_service_account", "gsi_credential", "routeGoogle"):
+        assert helper in out

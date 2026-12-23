@@ -9,6 +9,9 @@ expired ID token, revoked refresh token, rate limit, sync token gone...) and see
 Not affiliated with or endorsed by Google. Built on [emulate](https://github.com/vercel-labs/emulate)'s
 Google package (Apache-2.0), used unmodified as a library; see `NOTICE` and `THIRD_PARTY_NOTICES.md`.
 
+**AI agents writing tests:** run `python -m oauthbox agents` or `npx oauthbox agents` for the full instructions
+(every command, helper, scenario and seed key), or read [docs/AGENTS.md](docs/AGENTS.md). Both packages ship it.
+
 - [Install](#install) · [Quickstart](#quickstart-python) · [pytest](#pytest) · [Django allauth](#django-allauth) · [Node and TypeScript](#node-and-typescript)
 - [Flows and versions](#flows-and-versions) · [Scenarios](#scenarios) · [Seed file](#seed-file) · [Control API](#control-api) · [Endpoints](#endpoints)
 - [How faithful is it?](#how-faithful-is-it) · [Development](#development)

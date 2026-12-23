@@ -34,6 +34,7 @@ await build({
   },
 });
 for (const f of ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]) cpSync(`../${f}`, `${out}/${f}`);
+cpSync("../docs/AGENTS.md", `${out}/AGENTS.md`); // `python -m oauthbox agents` prints it
 
 const i = process.argv.indexOf("--binary");
 if (i >= 0) {

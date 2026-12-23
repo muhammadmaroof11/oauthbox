@@ -13,7 +13,8 @@
     "dist",
     "LICENSE",
     "NOTICE",
-    "THIRD_PARTY_NOTICES.md"
+    "THIRD_PARTY_NOTICES.md",
+    "AGENTS.md"
   ],
   "engines": {
     "node": ">=20"
@@ -22,7 +23,7 @@
     "build": "tsc -p tsconfig.json && node build-bundle.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "prepack": "tsc -p tsconfig.json && cp ../LICENSE ../NOTICE ../THIRD_PARTY_NOTICES.md . && cp ../README.md README.md"
+    "prepack": "tsc -p tsconfig.json && cp ../LICENSE ../NOTICE ../THIRD_PARTY_NOTICES.md . && cp ../README.md README.md && cp ../docs/AGENTS.md AGENTS.md"
   },
   "dependencies": {
     "@emulators/core": "0.15.0",

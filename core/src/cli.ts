@@ -2,6 +2,7 @@
 import { parseArgs } from "node:util";
 import { startGoogleMock } from "./index.js";
 import { loadConfig } from "./seed.js";
+import { existsSync, readFileSync } from "node:fs";
 
 // Not strict: emulate's own flags (e.g. --service google) are accepted and ignored.
 const { values: raw } = parseArgs({
@@ -22,10 +23,18 @@ const { values: raw } = parseArgs({
 
 const values = raw as { port: string; host: string; seed?: string; issuer?: string; "auto-approve"?: boolean; "emulate-compat"?: boolean; log?: boolean; oauth21?: boolean; help?: boolean };
 
+// `oauthbox agents`: the instructions for AI agents (AGENTS.md ships in the npm package).
+if (process.argv[2] === "agents") {
+  const file = [new URL("../AGENTS.md", import.meta.url), new URL("../../docs/AGENTS.md", import.meta.url)].find((u) => existsSync(u));
+  console.log(file ? readFileSync(file, "utf8") : "AGENTS.md is not in this install; see the oauthbox README.");
+  process.exit(0);
+}
+
 if (values.help) {
   console.log(
     "Usage: oauthbox [--port 4000] [--host 127.0.0.1] [--seed google-mock.yaml] [--issuer google|self] [--auto-approve] [--emulate-compat] [--log] [--oauth21]\n" +
-      "--port 0 picks a free port. The other flags override the seed file (see README).",
+      "--port 0 picks a free port. The other flags override the seed file (see README).\n" +
+      "oauthbox agents   prints the instructions for AI agents writing tests.",
   );
   process.exit(0);
 }
