@@ -19,7 +19,7 @@ Design doc (full detail, tables, architecture diagram): https://claude.ai/artifa
 - **v1 priorities:** Gmail, Calendar and account linking, on top of the core sign-in flows.
 - **Not in v1:**
   - One Tap / Sign in with Google button flow (the "Continue as Alice" pop-up that sends an ID token straight to the backend). Listed as a later option.
-  - Drive, Contacts (People API), and Gmail/Calendar push notifications (`watch`).
+  - Contacts (People API) and Gmail/Calendar push notifications (`watch`). (Drive was added on 2026-12-23.)
 
 ## Architecture
 
@@ -127,7 +127,8 @@ When several of these are set, the most specific wins: a per-request override, t
 - **Flows and versions (2026-12-23):** implicit flow, device flow, service accounts (JWT bearer, delegation, target_audience ID tokens), OAuth 2.1 mode, every published token/userinfo/tokeninfo path with its own shape, and `intercept()` for Node libraries that hard-code Google hosts. Table in README "Flows and versions". Each piece is its own commit.
 - **Login libraries (2026-12-23):** Authlib (Flask, FastAPI), Passport and Auth.js run against oauthbox in the testbed, with Google's real URLs, through `intercept()` (Python: requests/httpx/httplib2; Node: node:https and fetch). Table in the testbed README. Fixed for them: the access_token query parameter.
 - **Sign in with Google button / One Tap (2026-12-23):** `core/src/gsi.ts` serves a stand-in GIS client at `/gsi/client`; `/gsi/credential`, `/gsi/token`, `/gsi/code`. `routeGoogle(page)` for Playwright, `gsi_credential()` in Python. Tested in Chromium (testbed `node-libs/gis.test.mjs`) and with allauth's One Tap view.
-- **Roadmap Maroof approved (2026-12-23):** 1) flows and versions (done), 2) more login libraries (done): Auth.js, Passport, Authlib with FastAPI and Flask (no Spring, no Laravel), 3) Google services: the Sign in with Google button / One Tap (done), then Drive, then Contacts, 4) accuracy against real Google once Maroof provides a throwaway Cloud project. Usefulness first, launch later. Commit each piece separately with its tests.
+- **Drive v3 (2026-12-23):** `core/src/drive.ts` replaces emulate's Drive routes on the same store: search syntax, fields, uploads (media/multipart/resumable), copy, delete, trash, about, changes, permissions, 3 Drive scenarios (40 scenarios in all).
+- **Roadmap Maroof approved (2026-12-23):** 1) flows and versions (done), 2) more login libraries (done): Auth.js, Passport, Authlib with FastAPI and Flask (no Spring, no Laravel), 3) Google services: the Sign in with Google button / One Tap (done), then Drive (done), then Contacts, 4) accuracy against real Google once Maroof provides a throwaway Cloud project. Usefulness first, launch later. Commit each piece separately with its tests.
 
 ## Next steps
 

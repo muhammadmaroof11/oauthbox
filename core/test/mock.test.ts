@@ -628,3 +628,19 @@ describe("Drive", () => {
     expect((await api("/drive/v3/files", t)).status).toBe(403);
   });
 });
+
+describe("Drive scenarios", () => {
+  it("rate limit, storage quota on uploads only, and file not found", async () => {
+    const t = (await login({ scope: "openid https://www.googleapis.com/auth/drive" })).access_token;
+    await control("/scenario", { name: "drive_storage_quota_exceeded", once: true });
+    expect((await api("/drive/v3/files", t)).status).toBe(200); // a list is not an upload: still queued
+    const full = await api("/drive/v3/files", t, { method: "POST", body: JSON.stringify({ name: "x" }) });
+    expect([full.status, ((await full.json()) as any).error.errors[0].reason]).toEqual([403, "storageQuotaExceeded"]);
+    await control("/scenario", { name: "drive_rate_limited", once: true });
+    expect(((await (await api("/drive/v3/files", t)).json()) as any).error.errors[0]).toMatchObject({ reason: "userRateLimitExceeded", domain: "usageLimits" });
+    const f = (await (await api("/drive/v3/files", t, { method: "POST", body: JSON.stringify({ name: "y" }) })).json()) as any;
+    await control("/scenario", { name: "drive_file_not_found", once: true });
+    expect((await api(`/drive/v3/files/${f.id}`, t)).status).toBe(404);
+    expect((await api(`/drive/v3/files/${f.id}`, t)).status).toBe(200);
+  });
+});

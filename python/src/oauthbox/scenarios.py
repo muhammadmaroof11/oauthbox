@@ -14,6 +14,8 @@ SCENARIOS = (
     "gmail_insufficient_scope", "gmail_rate_limited", "gmail_message_not_found",
     # Calendar
     "calendar_sync_token_expired", "calendar_event_conflict", "calendar_rate_limited",
+    # Drive
+    "drive_rate_limited", "drive_storage_quota_exceeded", "drive_file_not_found",
 )
 
 

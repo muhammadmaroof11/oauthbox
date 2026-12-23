@@ -3,7 +3,7 @@
 Test "Sign in with Google", Gmail and Google Calendar code without a real Google account.
 
 oauthbox is a local server that speaks Google's OAuth 2.0 / OpenID Connect, Gmail API and Calendar API,
-with Google's paths and response shapes. You switch it into any of 37 scenarios (consent denied,
+with Google's paths and response shapes. You switch it into any of 40 scenarios (consent denied,
 expired ID token, revoked refresh token, rate limit, sync token gone...) and see what your app does.
 
 Not affiliated with or endorsed by Google. Built on [emulate](https://github.com/vercel-labs/emulate)'s
@@ -318,6 +318,10 @@ A queued scenario waits for a request it applies to, so a Gmail scenario is not 
 | `calendar_sync_token_expired` | events list with `syncToken` | 410 `fullSyncRequired` |
 | `calendar_event_conflict` | event insert | 409 `duplicate` |
 | `calendar_rate_limited` | Calendar | 429 `rateLimitExceeded` |
+| **Drive** | | |
+| `drive_rate_limited` | Drive | 403 `userRateLimitExceeded` (domain `usageLimits`) |
+| `drive_storage_quota_exceeded` | Drive create, upload, copy | 403 `storageQuotaExceeded` |
+| `drive_file_not_found` | Drive calls on one file | 404 "File not found: {id}." |
 
 Behaviour that needs no scenario: codes are single-use and expire after 10 minutes, refresh tokens come only with
 `access_type=offline` on first consent or `prompt=consent`, `include_granted_scopes=true` merges grants,
@@ -414,6 +418,7 @@ Google's paths, one port.
 | `POST /revoke` | Revokes the whole grant |
 | `/gmail/v1/users/me/...` | profile, messages, threads, labels, drafts, history, settings |
 | `/calendar/v3/...` | calendarList, events list (with `syncToken`), get, insert, patch, update, delete, freeBusy |
+| `/drive/v3/...`, `/upload/drive/v3/files` | files get, list, create, update, copy, delete, emptyTrash, export; media, multipart and resumable uploads; `fields`; about; changes; permissions |
 
 ## How faithful is it?
 
@@ -440,7 +445,11 @@ Not documented by Google, so written from what client libraries and developers r
 Google's docs show an older ID token example with `"email_verified": "true"` as a string. Current tokens use a
 boolean, and so does oauthbox.
 
-Not in v1: Drive, People API, push notifications (`watch`).
+Not in v1: People API, push notifications (`watch`), Drive revisions, comments and shared drives.
+
+Drive follows the Drive v3 reference: default fields, the search terms, uploads, changes and the error guide's bodies.
+Two exceptions. `drive.file` scope limits are not enforced: an app sees every file, not only the ones it created.
+And `export` returns the stored content as it is.
 
 The Sign in with Google stand-in follows Google's GIS JavaScript reference for the API and the credential's
 claims. Its chooser looks nothing like Google's, and FedCM is not simulated.

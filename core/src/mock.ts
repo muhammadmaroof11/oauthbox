@@ -1219,6 +1219,14 @@ ${users.map((u) => `<button name="email" value="${escapeHtml(u.email)}">Continue
         return googleError(c, 404, "Requested entity was not found.", "notFound", "NOT_FOUND");
       case "calendar_sync_token_expired":
         return syncTokenGone(c);
+      case "drive_rate_limited":
+        return googleError(c, 403, "User Rate Limit Exceeded", "userRateLimitExceeded", undefined, "usageLimits");
+      case "drive_storage_quota_exceeded":
+        return googleError(c, 403, "The user's Drive storage quota has been exceeded.", "storageQuotaExceeded");
+      case "drive_file_not_found": {
+        const id = new URL(c.req.url).pathname.split("/").pop();
+        return googleError(c, 404, `File not found: ${id}.`, "notFound", undefined, "global", { locationType: "parameter", location: "fileId" });
+      }
       case "calendar_event_conflict":
         return googleError(c, 409, "The requested identifier already exists.", "duplicate");
       default:

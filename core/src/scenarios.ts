@@ -42,6 +42,10 @@ export const SCENARIOS = [
   "calendar_sync_token_expired",
   "calendar_event_conflict",
   "calendar_rate_limited",
+  // Drive
+  "drive_rate_limited",
+  "drive_storage_quota_exceeded",
+  "drive_file_not_found",
 ] as const;
 
 export type ScenarioName = (typeof SCENARIOS)[number];
@@ -61,6 +65,7 @@ export interface RequestInfo {
 }
 
 const isGmail = (r: RequestInfo) => r.phase === "api" && /^\/(upload\/)?gmail\//.test(r.path);
+const isDrive = (r: RequestInfo) => r.phase === "api" && /^\/(upload\/)?drive\//.test(r.path);
 const isCalendar = (r: RequestInfo) => r.phase === "api" && r.path.startsWith("/calendar/");
 const isEventsCollection = (r: RequestInfo) => /^\/calendar\/v3\/calendars\/[^/]+\/events$/.test(r.path);
 const tokenish = (r: RequestInfo) => r.phase === "token" || r.phase === "refresh";
@@ -107,6 +112,10 @@ export const APPLIES: Record<ScenarioName, (r: RequestInfo) => boolean> = {
     isCalendar(r) && r.method === "GET" && isEventsCollection(r) && r.query.has("syncToken"),
   calendar_event_conflict: (r) => isCalendar(r) && r.method === "POST" && isEventsCollection(r),
   calendar_rate_limited: isCalendar,
+  drive_rate_limited: isDrive,
+  drive_storage_quota_exceeded: (r) =>
+    isDrive(r) && (r.method === "POST" || r.method === "PATCH") && (r.path.startsWith("/upload/") || /\/files$|\/copy$/.test(r.path)),
+  drive_file_not_found: (r) => isDrive(r) && /\/files\/[^/]+$/.test(r.path) && !r.path.endsWith("/trash"),
 };
 
 export function isScenario(name: unknown): name is ScenarioName {
