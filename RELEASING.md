@@ -4,6 +4,10 @@ Both workflows only run once the repository is on GitHub.
 
 ## One-time setup
 
+0. **Repository URL.** Uncomment `[project.urls]` in `python/pyproject.toml` and add
+   `"repository": {"type": "git", "url": "git+https://github.com/OWNER/oauthbox.git", "directory": "core"}`
+   to `core/package.json`, with the real owner and repository name.
+
 1. **PyPI trusted publisher.** On pypi.org, go to Your projects → Publishing → Add a new pending publisher:
    - project `oauthbox`
    - your GitHub owner and repository
